@@ -1,6 +1,10 @@
 # dsh-notifier 当前交接快照
 
-更新时间：2026-11-23。维护 fork：`LeonhardtHUST/dsh-notifier`；npm：`@leonhardthust/dsh-notifier`。上游署名与历史发布保持不变。
+更新时间：2026-12-04。维护 fork：`LeonhardtHUST/dsh-notifier`；npm：`@leonhardthust/dsh-notifier`。上游署名与历史发布保持不变。
+
+## 云端候选
+
+- MP04 配置根 npm manifest 和 GitHub Actions 的 Dependabot 周更新。现有 PR CI 校验零强制运行时依赖、根 lockfile 缺席、发布元数据和入口语法。基线 2231 项测试通过；平台端配置识别、依赖告警和首个机器人 PR 仍待合并后核验。见 [工作记录](.agents/workstreams/unified-dependency-maintenance.md)。
 
 ## 任务状态 type:state
 

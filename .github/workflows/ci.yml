@@ -39,7 +39,11 @@ jobs:
       - name: Verify zero mandatory runtime dependencies
         shell: bash # if [ -f ... ] 是 bash 语法，Windows runner 默认 pwsh 需显式指定
         run: |
-          if [ -f package-lock.json ]; then npm ls --prod --all; fi
+          test ! -e package-lock.json || { echo '请移除根 package-lock.json'; exit 1; }
           node -e "const p=require('./package.json'); const deps=Object.keys(p.dependencies??{}); if(deps.length>0){console.error('发现强制运行时依赖:',deps);process.exit(1)} console.log('OK: 零强制运行时依赖')"
+      - name: Verify release metadata and entry point
+        run: |
+          node scripts/verify-release.mjs
+          node --check src/index.mjs
       - name: Regenerate channel matrix (check README drift)
         run: node scripts/gen-channel-matrix.mjs --check

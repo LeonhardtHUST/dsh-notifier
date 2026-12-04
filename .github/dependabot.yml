@@ -1,0 +1,36 @@
+version: 2
+updates:
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+      time: '10:00'
+      timezone: Asia/Shanghai
+    commit-message:
+      prefix: 'build(deps): 更新依赖 '
+    groups:
+      optional-adapters:
+        patterns:
+          - '@larksuiteoapi/node-sdk'
+          - qrcode-terminal
+        update-types:
+          - minor
+          - patch
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+      time: '10:20'
+      timezone: Asia/Shanghai
+    commit-message:
+      prefix: 'ci(deps): 更新工作流依赖 '
+    groups:
+      github-maintained-actions:
+        patterns:
+          - 'actions/*'
+        update-types:
+          - minor
+          - patch
