@@ -1107,3 +1107,4 @@ export { createRateLimiter } from './tool-register.mjs'
 // v0.3.2：路由引擎（双向解析链 + 会话台账；供测试、CLI 与其它插件复用）
 export { createAgentRouter } from './routing/agent-router.mjs'
 export { createSessionRegistry, workspaceOf } from './routing/session-registry.mjs'
+export { createInteractionProviderRegistry } from './interaction/provider-v1.mjs'
