@@ -150,6 +150,26 @@ test('Native Home shows global DE approvals with stable ticket keys alongside no
   assert.equal(owner.calls.at(-1).method, 'GET')
 })
 
+test('Native Home never offers or submits a standing approval for a child ticket', async t => {
+  const rootTicket = ticket('id-root', 'root')
+  const childTicket = { ...ticket('id-child', 'child'), rootSessionId: 'root' }
+  const owner = fixture([rootTicket, childTicket])
+  owner.actions = ['approve', 'reject', 'always', 'return']
+  const { controller, consent, ui } = setup(t, owner)
+  await controller.refreshDeConsent()
+  const section = ui.DeConsentSection({ source: consent(), controller, t: key => key })
+  const cards = collect(section, node => node.type === 'article')
+  const actions = card => collect(card, node => ['deAlways', 'deApprove', 'deReject'].includes(flatten(node.children)) && typeof node.props.onClick === 'function')
+    .map(node => flatten(node.children))
+  assert.deepEqual(actions(cards[0]), ['deReject', 'deAlways', 'deApprove'])
+  assert.deepEqual(actions(cards[1]), ['deReject', 'deApprove'])
+  assert.equal(await controller.settleDeConsent('id-child', 'always'), false)
+  assert.equal(owner.calls.some(call => call.method === 'POST'), false)
+  assert.equal(await controller.settleDeConsent('id-child', 'approve'), true)
+  assert.equal(await controller.settleDeConsent('id-root', 'always'), true)
+  assert.deepEqual([...owner.decisions], [['id-child', 'approve'], ['id-root', 'always']])
+})
+
 test('Native DE refresh single-flights, retains failed reads, and hides a missing or unauthorized source', async t => {
   const first = deferred()
   const owner = fixture([ticket('id-a', 'session-a')])

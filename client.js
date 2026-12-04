@@ -13,6 +13,8 @@ window.__ModuleLoader__.load({
     const DE_CONSENT_URL = '/api/decision-engine/consent'
     const DE_LEGACY_ACTIONS = ['approve', 'reject', 'always']
     const DE_ACTIONS = [...DE_LEGACY_ACTIONS, 'return']
+    const isDeChild = item => typeof item?.rootSessionId === 'string' && item.rootSessionId.length > 0 && item.rootSessionId !== item.sessionId
+    const canSettleDe = (item, action, actions) => !!item && actions.includes(action) && (action !== 'always' || !isDeChild(item))
 
     const zh = Object.freeze({
       title: '通知与控制',
@@ -425,7 +427,7 @@ window.__ModuleLoader__.load({
 
       async function settle(id, action) {
         if (state.phase !== 'ready' || writes.has(id) || state.uncertain.includes(id)
-          || !state.actions.includes(action) || !state.pending.some(item => item.id === id)) return false
+          || !canSettleDe(state.pending.find(item => item.id === id), action, state.actions)) return false
         const feedback = deDraft(state, id)
         if (action === 'return' && !feedback.trim()) return false
         const body = JSON.stringify({ id, action, ...(state.actions.includes('return') && feedback ? { feedback } : {}) })
@@ -1202,7 +1204,7 @@ window.__ModuleLoader__.load({
         const code = display(item.code) || display(item.argsPreview)
         const context = [display(item.tool), display(item.shell), display(item.environment?.sandbox), display(item.environment?.cwd)].filter(Boolean)
         const feedback = deDraft(source, item.id)
-        const button = (action, label) => source.actions.includes(action) ? h(Button, {
+        const button = (action, label) => canSettleDe(item, action, source.actions) ? h(Button, {
           kind: action === 'approve' ? 'primary' : 'default',
           disabled: disabled || (action === 'return' && !feedback.trim()),
           onClick: () => void controller.settleDeConsent(item.id, action),
