@@ -10,6 +10,9 @@ window.__ModuleLoader__.load({
     const PANEL_ID = 'dsh-notifier'
     const RPC_CHANNEL = '/dsh-notifier'
     const NS = 'dsh-notifier.native'
+    const DE_CONSENT_URL = '/api/decision-engine/consent'
+    const DE_LEGACY_ACTIONS = ['approve', 'reject', 'always']
+    const DE_ACTIONS = [...DE_LEGACY_ACTIONS, 'return']
 
     const zh = Object.freeze({
       title: '通知与控制',
@@ -116,6 +119,22 @@ window.__ModuleLoader__.load({
       unknownError: '发生未知错误',
       staleData: '连接中断，当前显示的是上次成功读取的数据。',
       renderFailed: '通知与控制界面发生错误',
+      deApprovals: '决策引擎审批',
+      deRefresh: '刷新决策引擎审批',
+      deRefreshing: '正在刷新审批列表…',
+      deRefreshed: '审批列表已更新。',
+      deReadFailed: '读取审批列表失败。请刷新重试。',
+      deLastSync: '最近成功同步',
+      deNeverSynced: '尚未成功同步',
+      deNoApprovals: '全部会话当前没有待审项。',
+      deApprove: '批准本次调用',
+      deReject: '拒绝本次调用',
+      deAlways: '本会话总是允许',
+      deReturn: '退回修改',
+      deFeedback: '反馈（退回修改时必填）',
+      deDecisionRecorded: '已记录本次决定。',
+      deDecisionUnknown: '无法确认本次决定，请到原会话查看。',
+      deOpenSession: '打开会话',
     })
 
     const en = Object.freeze({
@@ -223,6 +242,22 @@ window.__ModuleLoader__.load({
       unknownError: 'An unknown error occurred',
       staleData: 'Connection interrupted; showing the last successfully loaded data.',
       renderFailed: 'Notify & Control could not render',
+      deApprovals: 'Decision Engine approvals',
+      deRefresh: 'Refresh Decision Engine approvals',
+      deRefreshing: 'Refreshing approvals…',
+      deRefreshed: 'Approvals updated.',
+      deReadFailed: 'Unable to load approvals. Refresh to retry.',
+      deLastSync: 'Last successful sync',
+      deNeverSynced: 'No successful sync yet',
+      deNoApprovals: 'No pending approvals across sessions.',
+      deApprove: 'Approve this call',
+      deReject: 'Reject this call',
+      deAlways: 'Always allow in this session',
+      deReturn: 'Return for editing',
+      deFeedback: 'Feedback (required when returning)',
+      deDecisionRecorded: 'Decision recorded.',
+      deDecisionUnknown: 'The decision could not be confirmed. Check the original session.',
+      deOpenSession: 'Open session',
     })
 
     function resolveText(ctx, value) {
@@ -310,6 +345,141 @@ window.__ModuleLoader__.load({
       return Object.freeze({ call })
     }
 
+    function createDeConsentClient(publish) {
+      const empty = () => ({ phase: 'idle', pending: [], actions: [], drafts: {}, acting: [], uncertain: [], lastSuccessAt: null,
+        refreshing: false, refreshResult: null, feedback: null })
+      let state = empty()
+      let read = null
+      const writes = new Map()
+      const update = patch => { state = { ...state, ...patch }; publish(state) }
+      const begin = () => {
+        const controller = new AbortController()
+        const timer = setTimeout(() => controller.abort(), 10_000)
+        timer?.unref?.()
+        const finish = () => clearTimeout(timer)
+        return { signal: controller.signal, finish, cancel() { finish(); controller.abort() } }
+      }
+      const ownerFetch = (request, init) => fetch(DE_CONSENT_URL, {
+        credentials: 'same-origin', cache: 'no-store', redirect: 'error', ...init, signal: request.signal,
+      })
+      const cancelRead = () => {
+        const previous = read
+        read = null
+        previous?.cancel()
+      }
+      const reset = () => {
+        cancelRead()
+        const previous = [...writes.values()]
+        writes.clear()
+        for (const request of previous) request.cancel()
+        state = empty()
+      }
+      const hide = () => { reset(); update({ phase: 'absent' }) }
+      const inaccessible = status => status === 401 || status === 403
+
+      function load(manual = false) {
+        if (typeof fetch !== 'function') return Promise.resolve()
+        if (read !== null) {
+          if (manual && !read.manual) {
+            read.manual = true
+            update({ refreshing: true, refreshResult: null })
+          }
+          return read.promise
+        }
+        const request = begin()
+        request.manual = manual
+        read = request
+        request.promise = Promise.resolve().then(async () => {
+          if (read !== request) return
+          try {
+            const response = await ownerFetch(request, { method: 'GET' })
+            if (read !== request) return
+            if (request.signal.aborted) throw new Error('Consent read interrupted')
+            if (response.status === 404 || inaccessible(response.status)) { hide(); return }
+            if (!response.ok) throw new Error('Consent read failed')
+            const payload = await response.json()
+            if (read !== request) return
+            if (request.signal.aborted) throw new Error('Consent read interrupted')
+            if (typeof payload?.enabled !== 'boolean' || !Array.isArray(payload.pending)) throw new Error('Invalid consent response')
+            if (!payload.enabled) { hide(); return }
+            const ids = new Set()
+            for (const item of payload.pending) {
+              if (typeof item?.id !== 'string' || !item.id || ids.has(item.id)) throw new Error('Invalid consent identity')
+              ids.add(item.id)
+            }
+            if (payload.actions !== undefined && !Array.isArray(payload.actions)) throw new Error('Invalid consent actions')
+            const actions = payload.actions === undefined ? DE_LEGACY_ACTIONS : DE_ACTIONS.filter(action => payload.actions.includes(action))
+            const drafts = actions.includes('return') ? Object.fromEntries(Object.entries(state.drafts).filter(([id]) => ids.has(id))) : {}
+            update({ phase: 'ready', pending: payload.pending, actions, drafts, lastSuccessAt: Date.now(), refreshing: false,
+              uncertain: state.uncertain.filter(id => ids.has(id)), refreshResult: request.manual ? 'success' : null })
+          } catch {
+            if (read === request) update({ phase: 'failed', refreshing: false, refreshResult: null })
+          } finally {
+            request.finish()
+            if (read === request) read = null
+          }
+        })
+        if (manual) update({ refreshing: true, refreshResult: null })
+        return request.promise
+      }
+
+      async function settle(id, action) {
+        if (state.phase !== 'ready' || writes.has(id) || state.uncertain.includes(id)
+          || !state.actions.includes(action) || !state.pending.some(item => item.id === id)) return false
+        const feedback = deDraft(state, id)
+        if (action === 'return' && !feedback.trim()) return false
+        const body = JSON.stringify({ id, action, ...(state.actions.includes('return') && feedback ? { feedback } : {}) })
+        const request = begin()
+        writes.set(id, request)
+        update({ acting: [...writes.keys()], feedback: null })
+        let confirmed = false
+        try {
+          const response = await ownerFetch(request, {
+            method: 'POST', headers: { 'content-type': 'application/json' }, body,
+          })
+          if (writes.get(id) !== request) return false
+          if (inaccessible(response.status)) { hide(); return false }
+          if (response.ok) {
+            const receipt = await response.json()
+            confirmed = !request.signal.aborted && receipt?.ok === true && receipt.id === id && receipt.action === action
+          }
+        } catch { /* A lost response leaves the outcome unknown until the owner can be read again. */ }
+        finally { request.finish() }
+        if (writes.get(id) !== request) return false
+        writes.delete(id)
+        cancelRead()
+        update({
+          acting: [...writes.keys()], refreshing: false, refreshResult: null,
+          ...(confirmed ? {
+            pending: state.pending.filter(item => item.id !== id),
+            drafts: Object.fromEntries(Object.entries(state.drafts).filter(([key]) => key !== id)),
+          } : { uncertain: [...state.uncertain, id] }),
+          feedback: confirmed ? 'recorded' : 'unknown',
+        })
+        await load()
+        return confirmed
+      }
+
+      return {
+        load, settle,
+        writeDraft(id, text) {
+          if (!state.actions.includes('return') || !state.pending.some(item => item.id === id)
+            || writes.has(id) || state.uncertain.includes(id) || typeof text !== 'string') return
+          update({ drafts: { ...state.drafts, [id]: text } })
+        },
+        available: () => state.phase !== 'absent',
+        leave() {
+          cancelRead()
+          if (state.phase === 'ready' || state.refreshing) update({ phase: 'stale', refreshing: false, refreshResult: null })
+        },
+        reset,
+      }
+    }
+
+    function deDraft(state, id) {
+      return Object.hasOwn(state.drafts, id) ? state.drafts[id] : ''
+    }
+
     class ErrorBoundary extends Component {
       constructor(props) {
         super(props)
@@ -330,6 +500,7 @@ window.__ModuleLoader__.load({
       let snapshot = Object.freeze({
         view: { kind: 'home' },
         home: null,
+        deConsent: null,
         channels: null,
         local: null,
         notifications: null,
@@ -356,6 +527,8 @@ window.__ModuleLoader__.load({
       let notificationRequest = null
       let noticeBaseline = true
       let noticeGeneration = 0
+      let dePoll = null
+      const deConsent = createDeConsentClient(value => emit({ deConsent: value }))
 
       async function loadNotifications({ baseline = false } = {}) {
         if (baseline) { noticeBaseline = true; noticeGeneration += 1 }
@@ -422,8 +595,21 @@ window.__ModuleLoader__.load({
       }
       const commit = (resource, value) => {
         const clock = clockPatch(value)
-        emit({ ...clock.patch, [resource]: value, error: null })
+        if (clock.epochChanged) deConsent.reset()
+        emit({ ...clock.patch, ...(clock.epochChanged ? { deConsent: null } : {}), [resource]: value, error: null })
+        if (clock.epochChanged && dePoll !== null) void deConsent.load()
         return clock.epochChanged
+      }
+
+      function mountDeConsent() {
+        if (disposed || dePoll !== null) return
+        void deConsent.load()
+        dePoll = setInterval(() => { if (!paused && deConsent.available()) void deConsent.load() }, 5_000)
+        return () => {
+          clearInterval(dePoll)
+          dePoll = null
+          deConsent.leave()
+        }
       }
 
       async function loadHome() {
@@ -502,6 +688,7 @@ window.__ModuleLoader__.load({
       }
       async function refreshCurrent() {
         if (disposed) return false
+        if (dePoll !== null && snapshot.view.kind === 'home') void deConsent.load()
         try {
           await loadNotifications().catch(() => {})
           const kind = snapshot.view.kind
@@ -670,6 +857,9 @@ window.__ModuleLoader__.load({
         waitAbort?.abort()
         waitAbort = null
         if (fallbackTimer !== null) clearInterval(fallbackTimer)
+        if (dePoll !== null) clearInterval(dePoll)
+        dePoll = null
+        deConsent.reset()
         listeners.clear()
       }
 
@@ -680,6 +870,7 @@ window.__ModuleLoader__.load({
         getSnapshot: () => snapshot,
         subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener) },
         loadHome, loadChannels, loadChannel, loadTasks, loadActivity,
+        mountDeConsent, refreshDeConsent: () => deConsent.load(true), settleDeConsent: deConsent.settle, writeDeDraft: deConsent.writeDraft,
         loadLocal, saveLocal, saveSuppressionPolicy, reportPresence,
         loadNotifications, saveNotifications, muteSession,
         dismissNotice(id) { emit({ notices: snapshot.notices.filter(row => row.id !== id) }) },
@@ -918,7 +1109,10 @@ window.__ModuleLoader__.load({
 
     function HomeView({ ctx, controller, state, t }) {
       const home = state.home
-      useEffect(() => { void controller.loadHome().catch(error => controller.reportError(error)) }, [])
+      useEffect(() => {
+        void controller.loadHome().catch(error => controller.reportError(error))
+        return controller.mountDeConsent()
+      }, [])
       const openAdvanced = () => {
         launchAdvancedConsole(controller, t)
       }
@@ -948,6 +1142,7 @@ window.__ModuleLoader__.load({
                   busy: state.busy[`question:${question.ref}`] === true,
                 })))
           : null,
+        h(DeConsentSection, { source: state.deConsent, controller, t }),
         h(Section, {
           title: t('running'),
           action: h('button', { className: 'dn-link', onClick: () => controller.navigate({ kind: 'tasks' }) }, `${t('viewAll')} →`),
@@ -972,6 +1167,62 @@ window.__ModuleLoader__.load({
           title: t('activity'),
           action: h('button', { className: 'dn-link', onClick: () => controller.navigate({ kind: 'activity' }) }, `${t('viewAll')} →`),
         }, ...(home?.activity?.length ? home.activity.slice(0, 5).map(item => h(ActivityRow, { key: item.id, ctx, item })) : [h('p', { className: 'dn-empty', key: 'empty' }, t('noActivity'))])))
+    }
+
+    function DeConsentSection({ source, controller, t }) {
+      if (!source || source.phase === 'absent' || source.phase === 'idle') return null
+      const display = value => typeof value === 'string' && value.trim().length > 0 ? value : null
+      const time = value => new Date(value).toLocaleTimeString(undefined, {
+        hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false,
+      })
+      const status = source.refreshing || source.phase === 'stale' ? 'deRefreshing'
+        : source.phase === 'failed' ? 'deReadFailed' : source.refreshResult === 'success' ? 'deRefreshed' : null
+      return h(Section, {
+        title: source.pending.length ? `${t('deApprovals')} (${source.pending.length})` : t('deApprovals'),
+        action: h(Button, {
+          className: 'dn-consentRefresh',
+          'aria-label': t('deRefresh'),
+          'aria-disabled': source.refreshing,
+          onClick: () => { if (!source.refreshing) void controller.refreshDeConsent() },
+        }, '↻ ', t('refresh')),
+      },
+      h('p', { className: 'dn-rowMeta' }, source.lastSuccessAt === null
+        ? t('deNeverSynced') : `${t('deLastSync')} ${time(source.lastSuccessAt)}`),
+      h('p', { className: 'dn-note', role: 'status' }, status ? t(status) : null),
+      h('p', { className: 'dn-note', role: 'status' }, source.feedback === 'recorded' ? t('deDecisionRecorded')
+        : source.feedback === 'unknown' ? t('deDecisionUnknown') : null),
+      source.phase === 'ready' && source.pending.length === 0 ? h('p', { className: 'dn-empty' }, t('deNoApprovals')) : null,
+      ...source.pending.map(item => {
+        const acting = source.acting.includes(item.id)
+        const uncertain = source.uncertain.includes(item.id)
+        const disabled = source.phase !== 'ready' || acting || uncertain
+        const title = display(item.summary) || display(item.label) || display(item.tool) || item.id
+        const explanation = display(item.explanation)
+        const session = display(item.sessionId)
+        const code = display(item.code) || display(item.argsPreview)
+        const context = [display(item.tool), display(item.shell), display(item.environment?.sandbox), display(item.environment?.cwd)].filter(Boolean)
+        const feedback = deDraft(source, item.id)
+        const button = (action, label) => source.actions.includes(action) ? h(Button, {
+          kind: action === 'approve' ? 'primary' : 'default',
+          disabled: disabled || (action === 'return' && !feedback.trim()),
+          onClick: () => void controller.settleDeConsent(item.id, action),
+        }, t(label)) : null
+        return h('article', { key: item.id, className: 'dn-question dn-consentCard', 'aria-busy': acting },
+          h('div', { className: 'dn-questionBody' },
+            h('strong', { className: 'dn-rowTitle' }, title),
+            session ? h('span', { className: 'dn-rowMeta' }, session) : null,
+            explanation ? h('span', { className: 'dn-rowMeta' }, explanation) : null,
+            context.length ? h('span', { className: 'dn-rowMeta' }, context.join(' · ')) : null,
+            code ? h('pre', { className: 'dn-consentCode', tabIndex: 0 }, h('code', null, code)) : null,
+            source.actions.includes('return') ? h('label', { className: 'dn-consentFeedback' },
+              h('span', { className: 'dn-rowMeta' }, t('deFeedback')),
+              h('textarea', { rows: 3, value: feedback, readOnly: acting || uncertain,
+                onChange: event => controller.writeDeDraft(item.id, event.target.value) })) : null,
+            acting || uncertain ? h('span', { className: 'dn-rowMeta', role: 'status' }, t(acting ? 'submitting' : 'deDecisionUnknown')) : null,
+            h('div', { className: 'dn-questionActions' },
+              session ? h(Button, { onClick: () => controller.openNotice({ sessionId: session }) }, t('deOpenSession')) : null,
+              button('reject', 'deReject'), button('return', 'deReturn'), button('always', 'deAlways'), button('approve', 'deApprove'))))
+      }))
     }
 
     function SetupFlow({ ctx, controller, channels, onDone, t }) {
@@ -1536,6 +1787,10 @@ window.__ModuleLoader__.load({
       .dn-question,.dn-setupCard,.dn-activation{border:.5px solid var(--dsw-alias-border-l2);border-radius:var(--dsw-radius-lg);background:var(--dsw-alias-bg-layer-1);padding:16px}
       .dn-question{display:flex;gap:12px}.dn-questionMark{width:24px;height:24px;border-radius:50%;display:grid;place-items:center;background:var(--dsw-alias-bg-layer-2)}
       .dn-questionBody{flex:1;display:flex;flex-direction:column;gap:6px}.dn-options{display:flex;gap:6px;flex-wrap:wrap;margin-top:4px}
+      .dn-consentRefresh{min-height:44px}.dn-consentRefresh[aria-disabled=true]{opacity:.5;cursor:default}
+      .dn-consentCard{margin-top:8px;overflow-wrap:anywhere}.dn-consentCard .dn-questionBody{min-width:0}
+      .dn-consentCode{margin:4px 0;padding:8px;max-height:180px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;background:var(--dsw-alias-bg-layer-2);border-radius:var(--dsw-radius-md)}
+      .dn-consentFeedback{display:flex;flex-direction:column;gap:4px}.dn-consentFeedback textarea{box-sizing:border-box;width:100%;padding:8px;resize:vertical;font:inherit;color:inherit;background:var(--dsw-alias-bg-layer-2);border:.5px solid var(--dsw-alias-border-l2);border-radius:var(--dsw-radius-md)}
       .dn-option{border:.5px solid var(--dsw-alias-border-l2);background:var(--dsw-alias-bg-base);color:inherit;border-radius:var(--dsw-radius-md);padding:6px 10px;cursor:pointer}
       .dn-option.is-selected{border-color:var(--dsw-alias-state-business-primary)}
       .dn-switchRow{display:flex;align-items:center;justify-content:space-between;gap:16px;min-height:52px;padding:8px 0}

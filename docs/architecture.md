@@ -107,6 +107,8 @@ An interaction key is an object with `hostInstanceId`, `providerInstanceId`, `re
 
 The registry is exposed through the internal module entry and exercised with protocol fixtures. Production source adapters, native and remote admission, and end-to-end host settlement require their respective host integrations.
 
+The Native Control Surface Home also reads Decision Engine's pending approvals through the host's same-origin `/api/decision-engine/consent` endpoint. The host restricts that exact Fetch route to an owner peer. Home posts the ticket ID and selected action back to the same endpoint and can include the full feedback when the source advertises that action. A failed or stale read disables decisions until the next successful snapshot. A rejected admission clears the local projection. This Home path uses the existing authenticated route directly. Notifier's own questions continue through their existing owner.
+
 ## Admin Boundary
 
 The server is a zero-dependency `node:http` wrapper around `admin/api.mjs`. It is loopback-only, requires `Authorization: Bearer`, caps request bodies at 1 MiB, caps SSE connections, and maps business errors to safe status/message responses. The UI is embedded in `src/admin/ui.mjs`; the API and CLI share the same router/store semantics.

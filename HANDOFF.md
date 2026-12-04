@@ -6,6 +6,7 @@
 
 - MP04 配置根 npm manifest 和 GitHub Actions 的 Dependabot 周更新。现有 PR CI 校验零强制运行时依赖、根 lockfile 缺席、发布元数据和入口语法。基线 2231 项测试通过；平台端配置识别、依赖告警和首个机器人 PR 仍待合并后核验。见 [工作记录](.agents/workstreams/unified-dependency-maintenance.md)。
 - MP19 的内部 Provider v1 入口可聚合获授权的 owner 快照、增量和结算请求。协议定向 7 项、全量 2238 项通过。完整生产来源注册、原生身份和实际宿主联调仍待对应切片。见 [架构](docs/architecture.md) 和 [工作记录](.agents/workstreams/mp19-provider-v1-projection.md)。
+- MP21 的原生控制面可经宿主同源 owner 路由列出并处理跨会话 DE 票据，与 notifier 自有问题同页显示。插件缺席时隐藏该来源，支持反馈时可提交原文或退回修改。全量 2244 项通过。Provider v1 生产注册和原生审批、宿主问卷的统一源仍在后续范围。
 
 ## 任务状态 type:state
 
