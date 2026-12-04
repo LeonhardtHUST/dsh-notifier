@@ -53,14 +53,15 @@ function receiptMatches(receipt, result, input, method, item, known) {
     result[field] === undefined || result[field] === receipt[field])
 }
 
-function acceptsVersion(version, item) {
+function acceptsVersion(source, version, item) {
   return !version || (item.revision >= version.revision
     && !(version.status !== 'pending' && item.status === 'pending')
-    && (version.status === null || version.status === item.status || version.revision < item.revision))
+    && (version.status === null || version.status === item.status
+      || ((!source.immutableTerminal || version.status === 'pending') && version.revision < item.revision)))
 }
 
 function updateVersion(source, key, item) {
-  if (!acceptsVersion(source.versions.get(key), item)) return false
+  if (!acceptsVersion(source, source.versions.get(key), item)) return false
   setBounded(source.versions, key, { revision: item.revision, status: item.status }, MAX_VERSIONS)
   return true
 }
@@ -156,7 +157,7 @@ async function ownerDelta(source, scope, previous, context, signal) {
     const item = checkedItem(event.item, source, scope)
     if ((event.type === 'upsert') !== (item.status === 'pending')) throw new Error('invalid_delta')
     const key = itemKey(item.interactionKey)
-    if (!acceptsVersion(versions.get(key), item)) throw new Error('invalid_delta')
+    if (!acceptsVersion(source, versions.get(key), item)) throw new Error('invalid_delta')
     versions.set(key, item)
     return { seq, type: event.type, item }
   })
@@ -169,7 +170,7 @@ function usableDelta(source, previous, batch) {
   const keys = new Set(previous.items.keys())
   for (const { item } of batch.events) {
     const key = itemKey(item.interactionKey)
-    if (!acceptsVersion(source.versions.get(key), item)) return false
+    if (!acceptsVersion(source, source.versions.get(key), item)) return false
     keys.add(key)
   }
   return keys.size <= MAX_ITEMS
@@ -294,7 +295,7 @@ export function createInteractionProviderRegistry({ principalOf, authorizationOf
     const { prior, snapshot, retained, read, visibilityUnknown } = result
     const items = new Map(retained.filter((item) => currentItem(source, item)).map((item) => [itemKey(item.interactionKey), item]))
     if (!snapshot || snapshot.watermark < source.watermark
-      || read.some((item) => !acceptsVersion(source.versions.get(itemKey(item.interactionKey)), item))) {
+      || read.some((item) => !acceptsVersion(source, source.versions.get(itemKey(item.interactionKey)), item))) {
       state.results.set(source, { ...prior, items, status: 'failed' })
       return
     }
@@ -381,7 +382,10 @@ export function createInteractionProviderRegistry({ principalOf, authorizationOf
         return failure('invalid_receipt')
       }
       if (item) {
-        if (!updateVersion(source, key, item) && method === 'get') return failure('revision_conflict')
+        if (!updateVersion(source, key, item)) {
+          if (method === 'get') return failure('revision_conflict')
+          if (source.immutableTerminal) return failure('invalid_receipt')
+        }
       } else if (receipt) {
         // The owner can acknowledge a decision with just a receipt. Keep pending
         // projections fenced until the owner supplies the actual terminal item.
@@ -399,7 +403,9 @@ export function createInteractionProviderRegistry({ principalOf, authorizationOf
   }
 
   return Object.freeze({
-    register(owner) {
+    // Trusted server-side adapter option; never derive this policy from a provider ID or client payload.
+    register(owner, { immutableTerminal = false } = {}) {
+      if (typeof immutableTerminal !== 'boolean') throw new TypeError('invalid_provider')
       if (disposed || typeof owner?.describe !== 'function' || typeof owner.authorize !== 'function'
         || typeof owner.list !== 'function') throw new TypeError('invalid_provider')
       const raw = owner.describe()
@@ -430,7 +436,7 @@ export function createInteractionProviderRegistry({ principalOf, authorizationOf
         canGet: typeof owner.get === 'function',
         canSubscribe: typeof owner.subscribe === 'function',
       })
-      const source = { id, owner, description, versions: new Map(), watermark: -1 }
+      const source = { id, owner, description, immutableTerminal, versions: new Map(), watermark: -1 }
       for (const old of replacedHostSources) {
         sources.delete(old.id)
         const { hostInstanceId, hostEpoch } = old.description

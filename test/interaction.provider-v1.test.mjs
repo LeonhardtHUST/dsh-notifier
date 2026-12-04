@@ -142,6 +142,47 @@ test('DE v1 golden mirror settles only an exact same-operation receipt', async t
   assert.equal(invalid.code, 'invalid_receipt')
 })
 
+test('DE v1 rejects a higher-revision rewrite of the same terminal decision across all reads', async t => {
+  const registry = createRegistry()
+  t.after(() => registry.dispose())
+  const de = provider('de')
+  registry.register(de.owner, { immutableTerminal: true })
+  const rejected = de.ticket('request-1', { status: 'rejected', revision: 4 })
+  const changed = { ...rejected, status: 'approved_once', revision: 5 }
+  const snapshot = (item, watermark) => ({ items: [item], complete: true, watermark, serverTime: 100 })
+  de.control.result = () => snapshot(rejected, 12)
+  const first = await registry.list(listRequest, alice)
+  assert.deepEqual(first.items, [rejected])
+  de.control.delta = () => ({ events: [{ seq: 13, type: 'terminal', item: changed }], watermark: 13, serverTime: 101 })
+  assert.deepEqual(await registry.subscribe({ cursor: first.subscribeCursor }, alice), { ok: false, code: 'resync_required' })
+  de.control.get = () => ({ status: 'terminal', item: changed })
+  assert.deepEqual(await registry.get(requestFor(rejected), alice), { ok: false, code: 'revision_conflict' })
+  de.control.resolve = input => ({ ok: true, receipt: receiptFor(input), item: changed })
+  assert.deepEqual(await registry.resolve(requestFor(rejected, {
+    action: 'approve', operationId: 'new-operation', expectedRevision: 4, data: null,
+  }), alice), { ok: false, code: 'invalid_receipt' })
+  de.control.result = () => snapshot(changed, 13)
+  const second = await registry.list(listRequest, alice)
+  assert.equal(second.complete, false)
+  assert.deepEqual(second.items, [rejected])
+  de.control.result = () => snapshot({ ...rejected, revision: 5 }, 13)
+  assert.equal((await registry.list(listRequest, alice)).complete, true)
+})
+
+test('a legacy owner does not inherit the DE terminal policy from its provider ID', async t => {
+  const registry = createRegistry()
+  t.after(() => registry.dispose())
+  const legacy = provider('de')
+  registry.register(legacy.owner)
+  const previous = legacy.ticket('request-1', { status: 'legacy_status_a', revision: 1 })
+  const next = { ...previous, status: 'legacy_status_b', revision: 2 }
+  legacy.control.result = () => ({ items: [previous], complete: true, watermark: 1, serverTime: 100 })
+  const first = await registry.list(listRequest, alice)
+  legacy.control.delta = () => ({ events: [{ seq: 2, type: 'terminal', item: next }], watermark: 2, serverTime: 101 })
+  const result = await registry.subscribe({ cursor: first.subscribeCursor }, alice)
+  assert.deepEqual(result.events.map(event => event.item), [next])
+})
+
 test('Provider v1 aggregates only authorized sources and keeps attempt and ownership identities distinct', async () => {
   let time = 300
   const registry = createRegistry({ now: () => time })
