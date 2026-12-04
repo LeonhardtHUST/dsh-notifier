@@ -93,6 +93,19 @@ here; the client graph id/package-name alignment and the `arrive` registration
 contract are source-verified only. No real provider/device was contacted, and
 the plugin's own loopback admin console was disabled in the disposable profiles.
 
+### Unified interactions capability preflight (2026-12-04)
+
+Checked the locally installed npm build of DSH `0.2.2-rc.5` on WSL2. This is public-interface/source evidence and isolated Web testing, not a device or production-profile certification.
+
+| Gate | Current capability | Safe behavior and next acceptance check |
+|---|---|---|
+| CAP01 — native interactions | `TypertGateway.getPendingRemoteEvents()` supplies only `event` and `agentId`; the session controller reduces them to pending-input categories. `ApprovalService.request()` asks a new question; it does not settle an enumerated existing approval. `UserQuestionService.answer()` applies to continued questions, while `attachWait()` attaches a foreground UI to a timed wait. | Keep native coverage incomplete and open the original session. A future Host adapter needs an authenticated owner-issued handle for the **same** live request, scoped list/get and a conditional settle/cancel operation tied to that resolver. Acceptance: multiple requests in one session, competing answers, cancellation and invalidation of old handles on reload. |
+| CAP02 — child questions | `UserQuestionService.assertLiveRoot()` checks the exact live Agent, then rejects native calls with subagent origin. DE's own live child tickets are a separate source. | Do not substitute a parent identity to answer a native child question. An explicit Host handoff would need to preserve the originating attempt and show the authorized user who is asking. Acceptance: a cross-tree answer cannot settle it; a valid handoff closes only the original request. |
+| CAP03 — desktop | In-app approvals were exercised in isolated Chromium. The [desktop action adapter](../src/adapters/desktop-actions.mjs) exposes platform-specific session actions, not a cross-application always-on-top window. Actual Windows/WSL/Linux/macOS notification delivery and focus behavior were not exercised here. | Keep the app surface as fallback. An optional Desktop window must reuse the original owner's authenticated operation, release its view on disconnect, and not cancel a request when the user only closes the window. Verify focus, close/mute, duplicate action, stale ticket and unsupported-platform behavior on the target device. |
+| CAP04 — multiple Hosts | The new and old plugin combinations were exercised against one local fixture Host. This does not establish remote discovery or identity forwarding. | Limit the first version to that Host. Verify per-Host admission, instance and epoch isolation, disconnect/reconnect and old-operation rejection before enabling cross-Host actions. |
+
+CAP01–CAP04 remain partial. The preflight does not change the Host, install a Desktop component, or connect to a production notification channel.
+
 ### rc.5 contract evidence
 
 Every row below was checked against the installed DSH `0.2.2-rc.5` package
