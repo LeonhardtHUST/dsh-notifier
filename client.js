@@ -126,6 +126,7 @@ window.__ModuleLoader__.load({
       deRefreshing: '正在刷新审批列表…',
       deRefreshed: '审批列表已更新。',
       deReadFailed: '读取审批列表失败。请刷新重试。',
+      deSessionOnly: '当前决策引擎只支持会话内审批。请打开原会话的「审批」标签处理。',
       deLastSync: '最近成功同步',
       deNeverSynced: '尚未成功同步',
       deNoApprovals: '全部会话当前没有待审项。',
@@ -249,6 +250,7 @@ window.__ModuleLoader__.load({
       deRefreshing: 'Refreshing approvals…',
       deRefreshed: 'Approvals updated.',
       deReadFailed: 'Unable to load approvals. Refresh to retry.',
+      deSessionOnly: 'This Decision Engine supports approvals only within a session. Open the Approvals tab in the original session.',
       deLastSync: 'Last successful sync',
       deNeverSynced: 'No successful sync yet',
       deNoApprovals: 'No pending approvals across sessions.',
@@ -380,7 +382,7 @@ window.__ModuleLoader__.load({
       const inaccessible = status => status === 401 || status === 403
 
       function load(manual = false) {
-        if (typeof fetch !== 'function') return Promise.resolve()
+        if (typeof fetch !== 'function' || (!manual && state.phase === 'session-only')) return Promise.resolve()
         if (read !== null) {
           if (manual && !read.manual) {
             read.manual = true
@@ -398,6 +400,17 @@ window.__ModuleLoader__.load({
             if (read !== request) return
             if (request.signal.aborted) throw new Error('Consent read interrupted')
             if (response.status === 404 || inaccessible(response.status)) { hide(); return }
+            if (response.status === 400) {
+              // The known legacy route requires a session ID; it cannot enumerate a global list.
+              const failure = await response.json()
+              if (read !== request) return
+              if (request.signal.aborted) throw new Error('Consent read interrupted')
+              if (failure?.error === 'sessionId is required') {
+                reset()
+                update({ phase: 'session-only' })
+                return
+              }
+            }
             if (!response.ok) throw new Error('Consent read failed')
             const payload = await response.json()
             if (read !== request) return
@@ -415,7 +428,11 @@ window.__ModuleLoader__.load({
             update({ phase: 'ready', pending: payload.pending, actions, drafts, lastSuccessAt: Date.now(), refreshing: false,
               uncertain: state.uncertain.filter(id => ids.has(id)), refreshResult: request.manual ? 'success' : null })
           } catch {
-            if (read === request) update({ phase: 'failed', refreshing: false, refreshResult: null })
+            if (read === request) {
+              // A temporary failure cannot prove that a known legacy source was upgraded.
+              if (state.phase === 'session-only') update({ refreshing: false, refreshResult: 'error' })
+              else update({ phase: 'failed', refreshing: false, refreshResult: null })
+            }
           } finally {
             request.finish()
             if (read === request) read = null
@@ -469,10 +486,12 @@ window.__ModuleLoader__.load({
             || writes.has(id) || state.uncertain.includes(id) || typeof text !== 'string') return
           update({ drafts: { ...state.drafts, [id]: text } })
         },
-        available: () => state.phase !== 'absent',
+        available: () => state.phase !== 'absent' && state.phase !== 'session-only',
         leave() {
           cancelRead()
-          if (state.phase === 'ready' || state.refreshing) update({ phase: 'stale', refreshing: false, refreshResult: null })
+          if (state.phase === 'ready' || state.refreshing) update({
+            phase: state.phase === 'session-only' ? state.phase : 'stale', refreshing: false, refreshResult: null,
+          })
         },
         reset,
       }
@@ -1178,7 +1197,7 @@ window.__ModuleLoader__.load({
         hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false,
       })
       const status = source.refreshing || source.phase === 'stale' ? 'deRefreshing'
-        : source.phase === 'failed' ? 'deReadFailed' : source.refreshResult === 'success' ? 'deRefreshed' : null
+        : source.phase === 'failed' || source.refreshResult === 'error' ? 'deReadFailed' : source.refreshResult === 'success' ? 'deRefreshed' : null
       return h(Section, {
         title: source.pending.length ? `${t('deApprovals')} (${source.pending.length})` : t('deApprovals'),
         action: h(Button, {
@@ -1188,8 +1207,10 @@ window.__ModuleLoader__.load({
           onClick: () => { if (!source.refreshing) void controller.refreshDeConsent() },
         }, '↻ ', t('refresh')),
       },
-      h('p', { className: 'dn-rowMeta' }, source.lastSuccessAt === null
-        ? t('deNeverSynced') : `${t('deLastSync')} ${time(source.lastSuccessAt)}`),
+      source.phase === 'session-only'
+        ? h('p', { className: 'dn-note' }, t('deSessionOnly'))
+        : h('p', { className: 'dn-rowMeta' }, source.lastSuccessAt === null
+          ? t('deNeverSynced') : `${t('deLastSync')} ${time(source.lastSuccessAt)}`),
       h('p', { className: 'dn-note', role: 'status' }, status ? t(status) : null),
       h('p', { className: 'dn-note', role: 'status' }, source.feedback === 'recorded' ? t('deDecisionRecorded')
         : source.feedback === 'unknown' ? t('deDecisionUnknown') : null),

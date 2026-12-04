@@ -6,7 +6,7 @@
 
 - MP04 配置根 npm manifest 和 GitHub Actions 的 Dependabot 周更新。现有 PR CI 校验零强制运行时依赖、根 lockfile 缺席、发布元数据和入口语法。基线 2231 项测试通过；平台端配置识别、依赖告警和首个机器人 PR 仍待合并后核验。见 [工作记录](.agents/workstreams/unified-dependency-maintenance.md)。
 - MP19 的内部 Provider v1 入口可聚合获授权的 owner 快照、增量和结算请求。历史快照与增量游标绑定可信授权版本，结算成功必须与具体操作回执匹配。定向 11 项，独立夹具 10 项，全量 2248 项。完整生产来源注册、原生身份和实际宿主联调仍待对应切片。见 [架构](docs/architecture.md) 和 [工作记录](.agents/workstreams/mp19-projection-integrity.md)。
-- MP21 的原生控制面经同源浏览器 owner 路由处理跨会话 DE 票据，与 notifier 自有问题同页显示。插件缺席时隐藏来源；支持反馈时可提交原文或退回修改。子票不提供长期授权。2026-12-04 隔离 Chromium + 已安装 DSH rc.5 HTTP 分发器验证 320px、刷新焦点、草稿保留和重复结算竞争；隔离全量 2249/2249。未修改现用宿主；Provider v1 生产注册、原生审批及问卷统一源仍待完成。
+- MP21 的原生控制面经同源浏览器 owner 路由处理跨会话 DE 票据，与 notifier 自有问题同页显示。插件缺席时隐藏来源；支持反馈时可提交原文或退回修改。子票不提供长期授权。2026-12-04 隔离 Chromium + 已安装 DSH rc.5 HTTP 分发器验证 320px、刷新焦点、草稿保留和重复结算竞争；新 Notifier 搭配仅支持会话范围的旧 DE 时提示回原会话的审批标签，不继续轮询全局列表；同时复验新 DE 结算路径。隔离全量 2250/2250。未修改现用宿主；Provider v1 生产注册、原生审批及问卷统一源仍待完成。
 
 ## 任务状态 type:state
 

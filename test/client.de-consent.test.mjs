@@ -170,6 +170,53 @@ test('Native Home never offers or submits a standing approval for a child ticket
   assert.deepEqual([...owner.decisions], [['id-child', 'approve'], ['id-root', 'always']])
 })
 
+test('Native Home shows the original-session fallback for a known legacy DE route', async t => {
+  const owner = fixture([ticket('id-a', 'session-a')])
+  owner.actions = ['approve', 'reject', 'return']
+  const { controller, consent, ui, timers } = setup(t, owner)
+  const leave = controller.mountDeConsent()
+  await controller.refreshDeConsent()
+  controller.writeDeDraft('id-a', 'draft from the previous epoch')
+  owner.read = () => Response.json({ error: 'sessionId is required' }, { status: 400 })
+  await controller.refreshDeConsent()
+  assert.equal(consent().phase, 'session-only')
+  assert.equal(consent().lastSuccessAt, null)
+  assert.deepEqual(ids(consent()), [])
+  assert.deepEqual(Object.keys(consent().drafts), [])
+  const section = ui.DeConsentSection({ source: consent(), controller, t: key => key })
+  assert.match(flatten(section), /deSessionOnly/)
+  assert.doesNotMatch(flatten(section), /deNoApprovals|deLastSync|deReadFailed/)
+  assert.equal(await controller.settleDeConsent('id-a', 'approve'), false)
+  owner.read = () => Response.json({ error: 'temporary failure' }, { status: 503 })
+  await controller.refreshDeConsent()
+  assert.equal(consent().phase, 'session-only', 'a failed manual refresh must not restart legacy polling')
+  assert.equal(consent().refreshResult, 'error')
+  const count = owner.calls.length
+  for (const timer of timers.values()) if ([5000, 30000].includes(timer.delay)) timer.callback()
+  await controller.refreshCurrent()
+  await tick()
+  assert.equal(owner.calls.length, count, 'neither poll nor generic Home refresh queries a known session-only source')
+  const delayed = deferred()
+  owner.read = () => delayed.promise
+  const probe = controller.refreshDeConsent()
+  await tick()
+  assert.equal(consent().refreshing, true)
+  leave()
+  assert.equal(consent().phase, 'session-only', 'leaving Home cancels the probe but retains known capability')
+  assert.equal(consent().refreshing, false)
+  controller.mountDeConsent()
+  delayed.resolve(Response.json({ enabled: true, pending: [ticket('late', 'session-a')] }))
+  await probe
+  assert.equal(owner.calls.length, count + 1, 'returning Home does not automatically probe the old source')
+  assert.deepEqual(ids(consent()), [], 'a response cancelled by navigation cannot restore a stale ticket')
+  owner.read = null
+  await controller.refreshDeConsent()
+  assert.equal(consent().phase, 'ready', 'manual refresh can discover an upgraded source')
+  owner.read = () => Response.json({ error: 'invalid sessionId' }, { status: 400 })
+  await controller.refreshDeConsent()
+  assert.equal(consent().phase, 'failed', 'unrelated errors do not masquerade as a legacy capability')
+})
+
 test('Native DE refresh single-flights, retains failed reads, and hides a missing or unauthorized source', async t => {
   const first = deferred()
   const owner = fixture([ticket('id-a', 'session-a')])
