@@ -9,6 +9,7 @@ const bob = Object.freeze({ authenticated: true, subject: 'local:bob' })
 const listRequest = { scope: globalScope }
 const createRegistry = (options) => createInteractionProviderRegistry({
   principalOf: (ctx) => ctx.authenticated === true ? ctx.subject : null,
+  authorizationOf: (ctx) => ctx.witness ?? 'fixture-auth-v1',
   ...options,
 })
 
@@ -73,6 +74,12 @@ function requestFor(item, extra = {}) {
     scope: globalScope, interactionKey: item.interactionKey, hostEpoch: item.hostEpoch, providerEpoch: item.providerEpoch,
     ...extra,
   }
+}
+
+function receiptFor(input, fields = {}) {
+  const { interactionKey, hostEpoch, providerEpoch, operationId, expectedRevision, action } = input
+  return { ok: true, interactionKey, hostEpoch, providerEpoch, operationId, expectedRevision,
+    revision: expectedRevision + 1, action, ...fields }
 }
 
 test('Provider v1 aggregates only authorized sources and keeps attempt and ownership identities distinct', async () => {
@@ -186,10 +193,13 @@ test('Provider v1 coalesces a refresh and invalidates cursors on gaps and topolo
     return { complete: true, watermark: 4, serverTime: 100, items: [de.ticket('request')] }
   }
   const pending = registry.list(listRequest, alice)
-  assert.equal(registry.list(listRequest, alice), pending)
+  const joined = registry.list(listRequest, alice)
   gate.resolve()
-  const first = await pending
+  const [first, second] = await Promise.all([pending, joined])
   assert.equal(de.calls.length, 1)
+  assert.deepEqual(first, second)
+  first.items[0].status = 'caller_mutation'
+  assert.equal(second.items[0].status, 'pending')
 
   de.control.delta = () => ({
     events: [{ seq: 5, type: 'terminal', item: de.ticket('request', { revision: 2, status: 'approved_once' }) }],
@@ -273,6 +283,7 @@ test('Provider v1 forwards frozen operation fields to the owner and uses owner r
   de.control.resolve = (input, ctx) => {
     assert.equal(ctx, alice)
     assert.equal(Object.hasOwn(input, 'actor'), false)
+    assert.equal(Object.isFrozen(input), true)
     const binding = JSON.stringify([ctx.subject, input.interactionKey, input.hostEpoch, input.providerEpoch,
       input.expectedRevision, input.action, input.data])
     const prior = operations.get(input.operationId)
@@ -281,7 +292,7 @@ test('Provider v1 forwards frozen operation fields to the owner and uses owner r
     if (status !== 'pending') return { ok: false, code: 'already_resolved' }
     writes += 1
     status = 'returned_for_edit'
-    const receipt = { ok: true, operationId: input.operationId, decision: status }
+    const receipt = receiptFor(input, { decision: status })
     operations.set(input.operationId, { binding, receipt })
     return receipt
   }
@@ -310,7 +321,7 @@ test('Provider v1 forwards frozen operation fields to the owner and uses owner r
   assert.equal((await registry.resolve(input, bob)).code, 'unauthorized')
   assert.equal((await registry.resolve({ ...input, expectedRevision: 0 }, alice)).code, 'revision_conflict')
   const [winner, duplicate] = await Promise.all([registry.resolve(input, alice), registry.resolve(input, alice)])
-  assert.deepEqual(winner, { ok: true, operationId: 'op-1', decision: 'returned_for_edit' })
+  assert.deepEqual(winner, receiptFor(input, { decision: 'returned_for_edit' }))
   assert.deepEqual(duplicate, winner)
   assert.equal(de.calls.find(({ operationId }) => operationId === 'op-1').data.text, input.data.text)
   assert.equal(writes, 1)
@@ -354,4 +365,131 @@ test('Provider v1 discards cached item access and its cursor when the owner revo
   const cached = await registry.list(listRequest, alice)
   assert.equal(cached.complete, false)
   assert.deepEqual(cached.items, [])
+})
+
+test('Provider v1 never reuses a wider projection for a narrower authorization witness', async () => {
+  const registry = createRegistry({ ownerTimeoutMs: 30 })
+  const de = provider('de')
+  de.control.allow = (_request, context) => context.subject === alice.subject
+  const wide = Object.freeze({ ...alice, witness: 'wide' })
+  const narrow = Object.freeze({ ...alice, witness: 'narrow' })
+  const item = de.ticket('request', { restrictedDetail: 'wide-only fields' })
+  de.control.result = () => ({ complete: true, watermark: 1, serverTime: 100, items: [item] })
+  registry.register(de.owner)
+  const old = await registry.list(listRequest, wide)
+  assert.equal(old.items[0].restrictedDetail, 'wide-only fields')
+  assert.ok(old.subscribeCursor)
+  assert.equal((await registry.subscribe({ cursor: old.subscribeCursor }, narrow)).code, 'resync_required')
+
+  de.control.result = ({ signal }) => new Promise(resolve => {
+    signal.addEventListener('abort', () => resolve({ complete: false, watermark: 1, serverTime: 100, items: [] }), { once: true })
+  })
+  const failed = await registry.list({ ...listRequest, witness: 'wide' }, narrow)
+  assert.deepEqual(failed.items, [])
+  assert.equal(failed.complete, false)
+  assert.equal(failed.sources[0].status, 'failed')
+
+  de.control.result = () => ({ complete: false, watermark: 1, serverTime: 100, items: [] })
+  assert.deepEqual((await registry.list(listRequest, narrow)).items, [])
+  assert.equal((await registry.list(listRequest, { ...wide })).items[0].restrictedDetail, 'wide-only fields',
+    'a fresh adapter context with the same trusted projection witness retains authorized coverage')
+})
+
+test('Provider v1 discards cached projections without a witness and checks rotation during a flight', async () => {
+  const de = provider('de')
+  const context = { ...alice, witness: 'wide' }
+  const valid = () => ({ complete: true, watermark: 1, serverTime: 100, items: [de.ticket('request')] })
+  de.control.allow = () => true
+  de.control.result = valid
+  const defaults = createRegistry({ authorizationOf: undefined })
+  defaults.register(de.owner)
+  const initial = await defaults.list(listRequest, context)
+  assert.equal(initial.items.length, 1)
+  assert.equal(initial.subscribeCursor, null)
+  const concurrent = await Promise.all([defaults.list(listRequest, context), defaults.list(listRequest, { ...context })])
+  assert.ok(concurrent.every(result => result.ok && result.subscribeCursor === null && result.items.length === 1))
+  context.witness = 'narrow'
+  de.control.result = () => { throw new Error('owner unavailable') }
+  assert.deepEqual((await defaults.list(listRequest, context)).items, [])
+
+  const registry = createRegistry()
+  registry.register(de.owner)
+  const entered = deferred()
+  const gate = deferred()
+  context.witness = 'wide'
+  de.control.result = async () => {
+    entered.resolve()
+    await gate.promise
+    return valid()
+  }
+  const old = registry.list(listRequest, context)
+  await entered.promise
+  context.witness = 'narrow'
+  gate.resolve()
+  assert.deepEqual(await old, { ok: false, code: 'resync_required' })
+  de.control.result = () => ({ complete: false, watermark: 1, serverTime: 100, items: [] })
+  assert.deepEqual((await registry.list(listRequest, context)).items, [])
+})
+
+test('Provider v1 rejects uncorrelated owner acknowledgements without changing the projection fence', async () => {
+  const registry = createRegistry()
+  const de = provider('de')
+  const item = de.ticket('request')
+  const terminal = { ...item, revision: 2, status: 'approved_once' }
+  const input = requestFor(item, { expectedRevision: 1, operationId: 'op-1', action: 'approve' })
+  de.control.result = () => ({ complete: true, watermark: 1, serverTime: 100, items: [item] })
+  registry.register(de.owner)
+  assert.equal((await registry.list(listRequest, alice)).complete, true)
+
+  const acceptedLooking = [
+    { ok: true },
+    { ok: true, item: terminal },
+    receiptFor(input, { operationId: 'another-operation' }),
+    receiptFor(input, { interactionKey: de.ticket('another-request').interactionKey }),
+    receiptFor(input, { providerEpoch: 'other-epoch' }),
+    receiptFor(input, { revision: 1 }),
+    receiptFor(input, { expectedRevision: 0 }),
+    receiptFor(input, { action: 'reject' }),
+    { ok: true, item: terminal, operationId: 'contradictory-envelope', receipt: receiptFor(input) },
+  ]
+  for (const result of acceptedLooking) {
+    de.control.resolve = () => ({ ...result, watermark: 900 })
+    assert.deepEqual(await registry.resolve(input, alice), { ok: false, code: 'invalid_receipt' })
+  }
+  assert.equal((await registry.resolve({ ...input, data: { value: NaN } }, alice)).code, 'invalid_request')
+  const reread = await registry.list(listRequest, alice)
+  assert.equal(reread.complete, true)
+  assert.equal(reread.items[0].status, 'pending')
+
+  de.control.get = () => ({ item: terminal, receipt: receiptFor(input, { operationId: 'another-operation' }), watermark: 800 })
+  assert.deepEqual(await registry.get(requestFor(item, { operationId: 'op-1' }), alice), { ok: false, code: 'invalid_receipt' })
+  de.control.get = () => ({ item: terminal, receipt: receiptFor(input) })
+  assert.deepEqual(await registry.get(requestFor(item), alice), { ok: false, code: 'invalid_receipt' })
+  assert.equal((await registry.list(listRequest, alice)).items[0].status, 'pending')
+
+  de.control.resolve = () => ({ ok: true, item: terminal, receipt: receiptFor(input) })
+  assert.equal((await registry.resolve(input, alice)).receipt.operationId, 'op-1')
+  const proven = await registry.get(requestFor(item, { operationId: 'op-1' }), alice)
+  assert.deepEqual(proven.receipt, receiptFor(input))
+})
+
+test('Provider v1 distinguishes explicitly hidden authorization from unverified coverage', async () => {
+  const registry = createRegistry()
+  const healthy = provider('healthy')
+  const partlyHidden = provider('hidden')
+  registry.register(healthy.owner)
+  registry.register(partlyHidden.owner)
+  await registry.list(listRequest, alice)
+  partlyHidden.control.allow = request => {
+    if (request.method === 'list') throw new Error('authorization provider failed')
+    return true
+  }
+  const unverified = await registry.list(listRequest, alice)
+  assert.equal(unverified.complete, false)
+  assert.deepEqual(unverified.sources.map(source => source.providerInstanceId), ['healthy'])
+  assert.deepEqual(unverified.items.map(item => item.interactionKey.providerInstanceId), ['healthy'])
+  partlyHidden.control.allow = () => false
+  const hidden = await registry.list(listRequest, alice)
+  assert.equal(hidden.complete, true)
+  assert.deepEqual(hidden.sources.map(source => source.providerInstanceId), ['healthy'])
 })

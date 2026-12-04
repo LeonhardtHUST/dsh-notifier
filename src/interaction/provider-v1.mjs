@@ -1,6 +1,7 @@
 // Provider v1 aggregates authorized owner projections. Settlement and durable receipts
 // stay with the owner. The registry is an in-process port for authenticated adapters.
 import { randomUUID } from 'node:crypto'
+import { isDeepStrictEqual } from 'node:util'
 import { setBounded } from '../inbound/_bounded.mjs'
 
 const MAX_SOURCES = 32
@@ -17,6 +18,7 @@ const itemKey = (key) => JSON.stringify(KEY_FIELDS.map((field) => key[field]))
 const validKey = (key) => KEY_FIELDS.every((field) => identifier(key?.[field]))
 const epochsMatch = (left, right) => left?.hostEpoch === right.hostEpoch && left?.providerEpoch === right.providerEpoch
 const failure = (code) => ({ ok: false, code })
+const wireCopy = (value) => JSON.parse(JSON.stringify(value))
 
 function scopeOf(scope) {
   if (scope?.type === 'global') return Object.freeze({ type: 'global' })
@@ -28,11 +30,27 @@ function scopeMatches(item, scope) {
   return scope.type === 'global' || item.sessionId === scope.sessionId
 }
 
-function checkedItem(item, source, scope) {
+function checkedItem(raw, source, scope) {
+  const item = wireCopy(raw)
   if (!validKey(item?.interactionKey) || ownerKey(item.interactionKey) !== source.id
     || !epochsMatch(item, source.description) || !sequence(item.revision)
     || !identifier(item.status) || !scopeMatches(item, scope)) throw new Error('invalid_item')
-  return structuredClone(item)
+  return item
+}
+
+function receiptMatches(receipt, result, input, method, item, known) {
+  if (!identifier(input.operationId) || receipt?.operationId !== input.operationId
+    || !validKey(receipt.interactionKey) || itemKey(receipt.interactionKey) !== itemKey(input.interactionKey)
+    || !epochsMatch(receipt, input) || !identifier(receipt.action)
+    || !sequence(receipt.expectedRevision) || !sequence(receipt.revision) || receipt.revision <= receipt.expectedRevision
+    || (receipt.ok !== undefined && receipt.ok !== true) || receipt.decision === 'pending') return false
+  if (method === 'resolve' && (receipt.action !== input.action || receipt.expectedRevision !== input.expectedRevision)) return false
+  if (item && (item.status === 'pending' || item.revision < receipt.revision)) return false
+  if (known?.status === 'pending' && known.revision >= receipt.revision) return false
+  if (result !== receipt && result.interactionKey !== undefined
+    && (!validKey(result.interactionKey) || itemKey(result.interactionKey) !== itemKey(input.interactionKey))) return false
+  return ['hostEpoch', 'providerEpoch', 'operationId', 'expectedRevision', 'revision', 'action'].every(field =>
+    result[field] === undefined || result[field] === receipt[field])
 }
 
 function acceptsVersion(version, item) {
@@ -68,20 +86,25 @@ async function beforeTimeout(timeoutMs, run) {
   } finally { clearTimeout(timer) }
 }
 
-async function can(source, method, request, context, timeoutMs) {
+async function authorization(source, method, request, context, timeoutMs) {
   try {
-    return await beforeTimeout(timeoutMs, (signal) => source.owner.authorize({ ...request, method, signal }, context)) === true
-  } catch { return false }
+    const result = await beforeTimeout(timeoutMs, (signal) => source.owner.authorize({ ...request, method, signal }, context))
+    return typeof result === 'boolean' ? result : null
+  } catch { return null }
+}
+
+async function can(source, method, request, context, timeoutMs) {
+  return await authorization(source, method, request, context, timeoutMs) === true
 }
 
 async function visible(source, rows, request, context, timeoutMs) {
-  const authorized = await Promise.all(rows.map((item) => can(source, 'get', {
+  const authorized = await Promise.all(rows.map((item) => authorization(source, 'get', {
     scope: request.scope,
     interactionKey: item.interactionKey,
     hostEpoch: item.hostEpoch,
     providerEpoch: item.providerEpoch,
   }, context, timeoutMs)))
-  return rows.filter((_, index) => authorized[index])
+  return { items: rows.filter((_, index) => authorized[index] === true), unverified: authorized.includes(null) }
 }
 
 async function ownerSnapshot(source, scope, context, signal) {
@@ -154,10 +177,11 @@ function usableDelta(source, previous, batch) {
 
 /**
  * An owner supplies describe(), authorize(), list(), and optional get/subscribe/resolve.
- * principalOf receives the adapter's verified context. Use an identity that is
- * unique across authentication realms. Request bodies never create identities.
+ * principalOf and authorizationOf receive the adapter's verified context. The
+ * optional authorization witness must change whenever the permitted projection
+ * changes. Without a witness, each list is fresh and cannot mint a cursor.
  */
-export function createInteractionProviderRegistry({ principalOf, now = Date.now, ownerTimeoutMs = 5_000 } = {}) {
+export function createInteractionProviderRegistry({ principalOf, authorizationOf, now = Date.now, ownerTimeoutMs = 5_000 } = {}) {
   const sources = new Map()
   const scopes = new Map()
   const cursors = new Map()
@@ -174,6 +198,13 @@ export function createInteractionProviderRegistry({ principalOf, now = Date.now,
       return identifier(value) ? value : null
     } catch { return null }
   }
+  const witnessOf = (context) => {
+    try {
+      const value = authorizationOf?.(context)
+      return identifier(value) ? value : null
+    } catch { return null }
+  }
+  const sameAccess = (context, subject, witness) => principal(context) === subject && witnessOf(context) === witness
 
   const active = (source) => !disposed && sources.get(source.id) === source
   const targetOf = (request) => validKey(request?.interactionKey) ? sources.get(ownerKey(request.interactionKey)) : undefined
@@ -191,7 +222,7 @@ export function createInteractionProviderRegistry({ principalOf, now = Date.now,
 
   function newCursor(state) {
     cursors.delete(state.cursor)
-    if (![...state.results].some(([source, result]) => source.description.canSubscribe && result.status !== 'failed')) {
+    if (!state.witness || ![...state.results].some(([source, result]) => source.description.canSubscribe && result.status !== 'failed')) {
       state.cursor = null
       return null
     }
@@ -201,9 +232,9 @@ export function createInteractionProviderRegistry({ principalOf, now = Date.now,
     return cursor
   }
 
-  function forgetItem(subject, source, key) {
+  function forgetItem(subject, witness, source, key) {
     for (const state of scopes.values()) {
-      if (state.subject !== subject || !state.results.get(source)?.items.delete(key)) continue
+      if (state.subject !== subject || state.witness !== witness || !state.results.get(source)?.items.delete(key)) continue
       cursors.delete(state.cursor)
       state.cursor = null
     }
@@ -211,7 +242,7 @@ export function createInteractionProviderRegistry({ principalOf, now = Date.now,
 
   function summary(state) {
     const records = [...state.results.entries()]
-    const complete = records.length > 0 && records.every(([, result]) => result.status === 'complete')
+    const complete = !state.authorizationUnknown && records.length > 0 && records.every(([, result]) => result.status === 'complete')
     return {
       ok: true,
       scope: { ...state.scope },
@@ -236,28 +267,31 @@ export function createInteractionProviderRegistry({ principalOf, now = Date.now,
 
   async function readSource(source, state, context) {
     const request = { scope: state.scope }
-    if (!await can(source, 'list', request, context, timeoutMs)) return null
+    const initial = await authorization(source, 'list', request, context, timeoutMs)
+    if (initial !== true) return { access: initial }
     let snapshot
     try {
       snapshot = await beforeTimeout(timeoutMs, (signal) => ownerSnapshot(source, state.scope, context, signal))
     } catch { /* use authorized prior data */ }
-    if (snapshot?.code === 'unauthorized' || !await can(source, 'list', request, context, timeoutMs)) return null
+    if (snapshot?.code === 'unauthorized') return { access: false }
+    const refreshed = await authorization(source, 'list', request, context, timeoutMs)
+    if (refreshed !== true) return { access: refreshed }
 
     const prior = state.results.get(source)
     const [retained, read] = await Promise.all([
       visible(source, [...(prior?.items.values() ?? [])], request, context, timeoutMs),
       visible(source, snapshot?.items ?? [], request, context, timeoutMs),
     ])
-    if (!await can(source, 'list', request, context, timeoutMs)) return null
-    return { prior, snapshot, retained, read }
+    const access = await authorization(source, 'list', request, context, timeoutMs)
+    return { access, prior, snapshot, retained: retained.items, read: read.items, visibilityUnknown: read.unverified }
   }
 
   function commitSnapshot(source, state, result) {
-    if (!result) {
+    if (result.access !== true) {
       state.results.delete(source)
       return
     }
-    const { prior, snapshot, retained, read } = result
+    const { prior, snapshot, retained, read, visibilityUnknown } = result
     const items = new Map(retained.filter((item) => currentItem(source, item)).map((item) => [itemKey(item.interactionKey), item]))
     if (!snapshot || snapshot.watermark < source.watermark
       || read.some((item) => !acceptsVersion(source.versions.get(itemKey(item.interactionKey)), item))) {
@@ -275,12 +309,13 @@ export function createInteractionProviderRegistry({ principalOf, now = Date.now,
       ...snapshot,
       items,
       lastSuccessAt: now(),
-      status: snapshot.complete ? 'complete' : 'incomplete',
+      status: snapshot.complete && !visibilityUnknown ? 'complete' : 'incomplete',
     })
   }
 
   async function forward(method, request, context) {
     const subject = principal(context)
+    const witness = witnessOf(context)
     const scope = scopeOf(request?.scope)
     if (!subject) return failure('unauthorized')
     if (!scope || !validKey(request?.interactionKey) || !identifier(request.hostEpoch)
@@ -302,49 +337,64 @@ export function createInteractionProviderRegistry({ principalOf, now = Date.now,
     }
     if (method === 'resolve') {
       try {
-        Object.assign(input, { expectedRevision: request.expectedRevision, action: request.action, data: structuredClone(request.data) })
+        const data = request.data === undefined ? undefined : wireCopy(request.data)
+        if (!isDeepStrictEqual(data, request.data)) return failure('invalid_request')
+        Object.assign(input, { expectedRevision: request.expectedRevision, action: request.action, data })
       } catch { return failure('invalid_request') }
     }
+    Object.freeze(input)
     const key = itemKey(input.interactionKey)
     const denied = () => {
-      if (method === 'get') forgetItem(subject, source, key)
+      if (method === 'get') forgetItem(subject, witness, source, key)
       return failure('unauthorized')
     }
-    if (!await can(source, method, input, context, timeoutMs)) return denied()
+    if (!await can(source, method, input, context, timeoutMs) || !sameAccess(context, subject, witness)) return denied()
     if (!active(source) || !epochsMatch(input, source.description)) return failure('stale_epoch')
     if (typeof source.owner[method] !== 'function') return failure('owner_unavailable')
     if (method === 'resolve' && !source.description.actions.includes(input.action)) return failure('unsupported_action')
 
     try {
-      const result = await beforeTimeout(timeoutMs, (signal) => {
+      const raw = await beforeTimeout(timeoutMs, (signal) => {
         if (!active(source)) return failure('stale_epoch')
+        if (!sameAccess(context, subject, witness)) return failure('unauthorized')
         return source.owner[method](method === 'get' ? { ...input, signal } : input, context)
       })
+      const result = wireCopy(raw)
       if (!active(source)) return failure('stale_epoch')
-      if (method === 'get' && !await can(source, method, input, context, timeoutMs)) return denied()
+      if (!await can(source, method, input, context, timeoutMs) || !sameAccess(context, subject, witness)) return denied()
       if (!active(source)) return failure('stale_epoch')
       if (result === null || typeof result !== 'object') return failure('owner_unavailable')
       if (result.code === 'unauthorized' || result.status === 'unauthorized') return denied()
       if (method === 'resolve' && typeof result.ok !== 'boolean') return failure('owner_unavailable')
       if (result.status === 'pending' && result.item?.status !== 'pending') return failure('owner_unavailable')
-      if (result.item) {
-        const item = checkedItem(result.item, source, scope)
-        if (itemKey(item.interactionKey) !== key) return failure('owner_unavailable')
-        if (method === 'resolve' && result.ok && item.status === 'pending') return failure('owner_unavailable')
+      const item = result.item ? checkedItem(result.item, source, scope) : null
+      if (item && itemKey(item.interactionKey) !== key) return failure('owner_unavailable')
+      const nestedReceipt = Object.hasOwn(result, 'receipt')
+      const settled = method === 'resolve' && result.ok === true
+      let receipt
+      if (settled || nestedReceipt) {
+        receipt = nestedReceipt ? result.receipt : result
+        if (result.ok === false || !receiptMatches(receipt, result, input, method, item, source.versions.get(key))) {
+          return failure('invalid_receipt')
+        }
+      } else if (result.operationId !== undefined && (method === 'get' || result.operationId !== input.operationId)) {
+        return failure('invalid_receipt')
+      }
+      if (item) {
         if (!updateVersion(source, key, item) && method === 'get') return failure('revision_conflict')
-      } else if (method === 'resolve' && result.ok === true) {
+      } else if (receipt) {
         // The owner can acknowledge a decision with just a receipt. Keep pending
         // projections fenced until the owner supplies the actual terminal item.
         const known = source.versions.get(key)
         if (!known || known.status === 'pending') {
           setBounded(source.versions, key, {
-            revision: Math.max(input.expectedRevision, known?.revision ?? 0),
+            revision: receipt.revision,
             status: null,
           }, MAX_VERSIONS)
         }
       }
       if (sequence(result.watermark)) source.watermark = Math.max(source.watermark, result.watermark)
-      return structuredClone(result)
+      return result
     } catch { return failure('owner_unavailable') }
   }
 
@@ -397,24 +447,28 @@ export function createInteractionProviderRegistry({ principalOf, now = Date.now,
     },
 
     async describe(request, context) {
-      if (!principal(context)) return failure('unauthorized')
+      const subject = principal(context)
+      const witness = witnessOf(context)
+      if (!subject) return failure('unauthorized')
       const scope = scopeOf(request?.scope)
       if (!scope) return failure('invalid_request')
       const allowed = await Promise.all([...sources.values()].map(async (source) =>
         (await can(source, 'describe', { scope }, context, timeoutMs)) ? source : null))
+      if (!sameAccess(context, subject, witness)) return failure('unauthorized')
       return { ok: true, protocolVersion: 1, sources: allowed.filter((source) => source && active(source)).map((source) => source.description) }
     },
 
     list(request, context) {
       const subject = principal(context)
+      const witness = witnessOf(context)
       const scope = scopeOf(request?.scope)
       if (!subject) return Promise.resolve(failure('unauthorized'))
       if (!scope || request.cursor != null) return Promise.resolve(failure('invalid_request'))
-      const key = JSON.stringify([subject, scope])
-      const match = scopes.get(key)
-      const state = match ?? { key, subject, scope, results: new Map(), generation: 0, lastCompleteSuccessAt: null }
-      if (state.flight?.context === context && state.flight.topology === topology) return state.flight.promise
-      setBounded(scopes, key, state, MAX_SCOPES, (_, evicted) => cursors.delete(evicted.cursor))
+      const key = JSON.stringify([subject, witness, scope])
+      const match = witness ? scopes.get(key) : undefined
+      const state = match ?? { key, subject, witness, scope, results: new Map(), generation: 0, lastCompleteSuccessAt: null }
+      if (state.flight?.context === context && state.flight.topology === topology) return state.flight.promise.then(structuredClone)
+      if (witness) setBounded(scopes, key, state, MAX_SCOPES, (_, evicted) => cursors.delete(evicted.cursor))
       const generation = ++state.generation
       const startTopology = topology
       state.lastAttemptAt = now()
@@ -422,28 +476,33 @@ export function createInteractionProviderRegistry({ principalOf, now = Date.now,
       state.flight = flight
       flight.promise = Promise.all([...sources.values()].map(async (source) => [source, await readSource(source, state, context)]))
         .then((results) => {
-          if (scopes.get(key) !== state || generation !== state.generation || topology !== startTopology) return failure('resync_required')
+          if ((witness && scopes.get(key) !== state) || generation !== state.generation || topology !== startTopology
+            || !sameAccess(context, subject, witness)) return failure('resync_required')
+          state.authorizationUnknown = results.some(([, result]) => result.access === null)
           for (const [source, result] of results) commitSnapshot(source, state, result)
           const output = summary(state)
           if (output.complete) state.lastCompleteSuccessAt = now()
           return {
             ...output,
             lastCompleteSuccessAt: state.lastCompleteSuccessAt,
-            items: structuredClone([...state.results].flatMap(([source, result]) =>
-              [...result.items.values()].filter((item) => currentItem(source, item)))),
+            items: [...state.results].flatMap(([source, result]) =>
+              [...result.items.values()].filter((item) => currentItem(source, item))),
             subscribeCursor: newCursor(state),
           }
         })
-        .finally(() => { if (state.flight === flight) state.flight = null })
-      return flight.promise
+        .finally(() => {
+          if (state.flight === flight) state.flight = null
+        })
+      return flight.promise.then(structuredClone)
     },
 
     async subscribe(request, context) {
       const subject = principal(context)
+      const witness = witnessOf(context)
       if (!subject) return failure('unauthorized')
       const entry = cursors.get(request?.cursor)
       const state = entry && scopes.get(entry.key)
-      if (!state || state.subject !== subject) return failure('resync_required')
+      if (!state || !witness || state.subject !== subject || state.witness !== witness) return failure('resync_required')
       if (state.cursor !== request.cursor || entry.topology !== topology
         || (request.scope !== undefined && JSON.stringify(scopeOf(request.scope)) !== JSON.stringify(state.scope))) {
         return failure('resync_required')
@@ -460,13 +519,13 @@ export function createInteractionProviderRegistry({ principalOf, now = Date.now,
           const batch = await beforeTimeout(timeoutMs, (signal) => ownerDelta(source, scope, previous, context, signal))
           if (batch.code === 'unauthorized') return { source, revoked: true }
           const checked = await visible(source, [...previous.items.values(), ...batch.events.map((event) => event.item)], state, context, timeoutMs)
-          const everyVisible = checked.length === previous.items.size + batch.events.length
+          const everyVisible = checked.items.length === previous.items.size + batch.events.length
           if (!await can(source, 'subscribe', { scope }, context, timeoutMs) || !everyVisible) return { source, revoked: true }
           return { source, previous, batch }
         } catch { return { source } }
       }))
       if (topology !== entry.topology || generation !== state.generation || state.cursor !== request.cursor
-        || scopes.get(state.key) !== state) return failure('resync_required')
+        || scopes.get(state.key) !== state || !sameAccess(context, subject, witness)) return failure('resync_required')
       for (const result of outgoing) {
         if (result.revoked) state.results.delete(result.source)
       }
