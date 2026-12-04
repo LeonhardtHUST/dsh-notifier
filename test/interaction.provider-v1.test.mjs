@@ -1,5 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
+import { readFileSync } from 'node:fs'
 import { createInteractionProviderRegistry } from '../src/index.mjs'
 
 const globalScope = { type: 'global' }
@@ -81,6 +83,64 @@ function receiptFor(input, fields = {}) {
   return { ok: true, interactionKey, hostEpoch, providerEpoch, operationId, expectedRevision,
     revision: expectedRevision + 1, action, ...fields }
 }
+
+const deGoldenBytes = readFileSync(new URL('./fixtures/contracts/provider-v1.json', import.meta.url))
+const deGolden = JSON.parse(deGoldenBytes)
+
+function mirroredRegistry(t, { complete = true, wrongReceipt = false } = {}) {
+  const registry = createRegistry({ now: () => 1030 })
+  const cursors = []
+  registry.register({
+    describe: () => ({ ...deGolden.ownerDescription, complete }),
+    authorize: (_request, context) => context === alice,
+    list({ cursor }) {
+      cursors.push(cursor ?? null)
+      assert.ok(cursor == null || cursor === deGolden.ownerPages[0].nextCursor)
+      return structuredClone(deGolden.ownerPages[cursor == null ? 0 : 1])
+    },
+    get: () => structuredClone(deGolden.reads.getResult),
+    subscribe(request) {
+      assert.equal(request.cursor, deGolden.reads.subscribeRequest.cursor)
+      return structuredClone(deGolden.reads.batch)
+    },
+    resolve(request) {
+      assert.deepEqual(request.data, deGolden.request.data)
+      const receipt = structuredClone(deGolden.receipt)
+      if (wrongReceipt) receipt.operationId = 'different-operation'
+      return receipt
+    },
+  })
+  t.after(() => registry.dispose())
+  return { registry, cursors }
+}
+
+test('DE v1 golden mirror matches pinned bytes and current registry reads', async t => {
+  assert.equal(createHash('sha256').update(deGoldenBytes).digest('hex'), '8979e217e1529884688766e813b4cb94674854fcb26d2547aef3919b06e9bb14')
+  const { registry, cursors } = mirroredRegistry(t, { complete: false })
+  const scope = deGolden.request.scope
+  assert.deepEqual(await registry.list({ scope }, {}), { ok: false, code: 'unauthorized' })
+  assert.deepEqual(cursors, [])
+  const first = await registry.list({ scope }, alice)
+  assert.deepEqual(cursors, [null, 'page-2'])
+  assert.deepEqual(first.items, deGolden.ownerPages[0].items)
+  assert.equal(first.complete, false, 'complete owner pages cannot expand declared coverage')
+  assert.deepEqual(await registry.get(deGolden.reads.getRequest, alice), deGolden.reads.getResult)
+  const delta = await registry.subscribe({ scope, cursor: first.subscribeCursor }, alice)
+  assert.deepEqual(delta.events, deGolden.reads.batch.events)
+  assert.equal(typeof registry.getReceipt, 'undefined', 'historical DE draft is not enabled by the mirror')
+})
+
+test('DE v1 golden mirror settles only an exact same-operation receipt', async t => {
+  const good = mirroredRegistry(t)
+  const bad = mirroredRegistry(t, { wrongReceipt: true })
+  const scope = deGolden.request.scope
+  await good.registry.list({ scope }, alice)
+  await bad.registry.list({ scope }, alice)
+  assert.deepEqual(await good.registry.resolve(deGolden.request, alice), deGolden.receipt)
+  const invalid = await bad.registry.resolve(deGolden.request, alice)
+  assert.equal(invalid.ok, false)
+  assert.equal(invalid.code, 'invalid_receipt')
+})
 
 test('Provider v1 aggregates only authorized sources and keeps attempt and ownership identities distinct', async () => {
   let time = 300
