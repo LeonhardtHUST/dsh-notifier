@@ -169,6 +169,24 @@ test('DE v1 rejects a higher-revision rewrite of the same terminal decision acro
   assert.equal((await registry.list(listRequest, alice)).complete, true)
 })
 
+test('The DE terminal policy still accepts a same-status revision bump and rejects bad options', async t => {
+  const registry = createRegistry()
+  t.after(() => registry.dispose())
+  const de = provider('de')
+  assert.throws(() => registry.register(de.owner, { immutableTerminal: 'yes' }), TypeError,
+    'the policy option must be a real boolean, never a truthy string')
+  registry.register(de.owner, { immutableTerminal: true })
+  const first = de.ticket('request-1', { status: 'answered', revision: 4 })
+  de.control.result = () => ({ items: [first], complete: true, watermark: 10, serverTime: 100 })
+  await registry.list(listRequest, alice)
+  // Progress within the same terminal status is legitimate bookkeeping, not a rewrite.
+  de.control.get = () => ({ status: 'terminal', item: { ...first, revision: 5 } })
+  const read = await registry.get(requestFor(first), alice)
+  // A successful owner read is returned as-is; only failures carry { ok: false }.
+  assert.equal(read.status, 'terminal', JSON.stringify(read))
+  assert.equal(read.item.revision, 5)
+})
+
 test('a legacy owner does not inherit the DE terminal policy from its provider ID', async t => {
   const registry = createRegistry()
   t.after(() => registry.dispose())
