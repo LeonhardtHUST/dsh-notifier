@@ -106,6 +106,12 @@ Checked the locally installed npm build of DSH `0.2.2-rc.5` on WSL2. This is pub
 
 CAP01–CAP04 remain partial. The preflight does not change the Host, install a Desktop component, or connect to a production notification channel.
 
+### A reusable source-level probe (2026-12-05)
+
+The Decision Engine worktree now ships `scripts/probe-host-capabilities.mjs`, which re-derives the two missing members above from the installed package text without importing it (importing the Host could run side effects). Run against the same `0.2.2-rc.5` install it reports `approval.request`, `remote.pending-events`, `questions.answer` and `questions.live-root` present, and `approval.settle-existing` plus `remote.resolver-handle` absent.
+
+That matches this table's CAP01 row, so the two repositories now state the same gap from the same evidence. The paired minimal Host API proposal (two members, exact failure codes, decision order, owner-only settling and no child handles) lives in the Decision Engine worktree as `docs/design/host-api-proposal-cap01.md`; it is a proposal, the Host is unmodified.
+
 ### rc.5 contract evidence
 
 Every row below was checked against the installed DSH `0.2.2-rc.5` package
