@@ -53,7 +53,29 @@ function ownerRoute(initial = []) {
   }
 }
 
-function window(route, { timers } = {}) {
+function scheduler() {
+  let id = 0
+  const pending = new Map()
+  return {
+    pending,
+    setTimeout(callback, delay) { pending.set(++id, { callback, delay }); return id },
+    clearTimeout(key) { pending.delete(key) },
+    /** Run every timeout the client scheduled for <= 60s, earliest first. */
+    fireShort() {
+      const due = [...pending].filter(([, timer]) => timer.delay <= 60_000).sort((a, b) => a[1].delay - b[1].delay)
+      for (const [key, timer] of due) { pending.delete(key); timer.callback() }
+      return due.length
+    },
+  }
+}
+
+function window(route, { timers, clock = scheduler(), now = { at: Date.now() } } = {}) {
+  // A controllable clock: the client's `Date.now()` and its timers advance together,
+  // so expiry is driven exactly instead of waited on.
+  class FakeDate extends Date {
+    constructor(...args) { if (args.length === 0) super(now.at); else super(...args) }
+    static now() { return now.at }
+  }
   let registration
   const React = {
     Component: class {},
@@ -65,7 +87,7 @@ function window(route, { timers } = {}) {
     fetch: route.fetch,
     setInterval(callback, delay) { const id = timers.next(); timers.set(id, { callback, delay }); return id },
     clearInterval(id) { timers.delete(id) },
-    setTimeout, clearTimeout, AbortController,
+    setTimeout: clock.setTimeout.bind(clock), clearTimeout: clock.clearTimeout.bind(clock), AbortController, Date: FakeDate,
   }, { filename: 'client.js' })
   const bundle = registration.factory(name => {
     assert.equal(name, 'react')
@@ -74,7 +96,7 @@ function window(route, { timers } = {}) {
   const controller = bundle.__test.createController({
     connection: { rpc: { async call() { return { ok: true, value: { epoch: 'host-a', revision: 1, questions: [] } } } } },
   })
-  return { controller, state: () => controller.getSnapshot(), consent: () => controller.getSnapshot().deConsent }
+  return { controller, clock, now, state: () => controller.getSnapshot(), consent: () => controller.getSnapshot().deConsent }
 }
 
 function timerTable() {
@@ -99,8 +121,9 @@ test('a second window that settles an already-settled ticket loses only that row
   assert.equal(a.consent().pending.length, 2)
   assert.equal(b.consent().pending.length, 2)
 
-  // Window A drafts feedback on the ticket it will settle, and on the other one.
-  b.controller.writeDeDraft('id-a', 'draft kept for the other row')
+  // Window B drafts feedback on both rows: the settled row loses only its own draft.
+  b.controller.writeDeDraft('id-a', 'draft for the row being settled elsewhere')
+  b.controller.writeDeDraft('id-b', 'draft for the untouched row')
   assert.equal(await a.controller.settleDeConsent('id-a', 'approve'), true)
   assert.deepEqual(route.decisions.get('id-a'), 'approve')
 
@@ -110,7 +133,8 @@ test('a second window that settles an already-settled ticket loses only that row
   const state = b.consent()
   assert.equal(state.pending.some(item => item.id === 'id-a'), false, 'settled row is gone from the list')
   assert.equal(state.feedback, 'settled', 'the second window gets a definite result, not a generic error')
-  assert.equal(state.drafts['id-a'], undefined, 'only the settled row loses its draft')
+  assert.equal(state.drafts['id-a'], undefined, 'the settled row loses its draft')
+  assert.equal(state.drafts['id-b'], 'draft for the untouched row', 'the untouched row keeps its draft')
   assert.equal(b.consent().uncertain.includes('id-a'), false)
   // Nothing else changed for B.
   assert.equal(b.consent().pending.some(item => item.id === 'id-b'), true)
@@ -120,19 +144,23 @@ test('a second window that settles an already-settled ticket loses only that row
 })
 
 test('an expired ticket is pruned on time in both windows without clearing other drafts', async t => {
-  const soon = Date.now() + 40
-  const route = ownerRoute([ticket('id-exp', { expiresAt: soon }), ticket('id-live')])
-  const a = window(route, { timers: timerTable() })
-  const b = window(route, { timers: timerTable() })
+  const clockNow = { at: Date.now() }
+  const route = ownerRoute([ticket('id-exp', { expiresAt: clockNow.at + 5_000 }), ticket('id-live')])
+  const a = window(route, { timers: timerTable(), now: clockNow })
+  const b = window(route, { timers: timerTable(), now: clockNow })
   t.after(() => { a.controller.dispose(); b.controller.dispose() })
 
   await a.controller.mountDeConsent()
   await b.controller.mountDeConsent()
   await tick()
   assert.equal(a.consent().pending.length, 2)
+  assert.equal(b.consent().pending.length, 2)
   b.controller.writeDeDraft('id-live', 'keep me')
 
-  await new Promise(done => setTimeout(done, 60))
+  // Advance the shared clock past the expiry, then run exactly the timers scheduled.
+  clockNow.at += 6_000
+  assert.ok(a.clock.fireShort() > 0, 'window a scheduled an expiry timer')
+  assert.ok(b.clock.fireShort() > 0, 'window b scheduled an expiry timer')
   await tick()
   for (const [name, win] of [['a', a], ['b', b]]) {
     const state = win.consent()
