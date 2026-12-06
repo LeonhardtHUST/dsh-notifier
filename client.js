@@ -13,6 +13,8 @@ window.__ModuleLoader__.load({
     const DE_CONSENT_URL = '/api/decision-engine/consent'
     const DE_LEGACY_ACTIONS = ['approve', 'reject', 'always']
     const DE_ACTIONS = [...DE_LEGACY_ACTIONS, 'return']
+    // DE 的 owner 路由只在票据已结算/已过期/不可见时回这一个确定 404；队列被禁用是 409。
+    const DE_ALREADY_SETTLED = 'unknown request or action'
     const isDeChild = item => typeof item?.rootSessionId === 'string' && item.rootSessionId.length > 0 && item.rootSessionId !== item.sessionId
     const canSettleDe = (item, action, actions) => !!item && actions.includes(action) && (action !== 'always' || !isDeChild(item))
 
@@ -137,6 +139,7 @@ window.__ModuleLoader__.load({
       deFeedback: '反馈（退回修改时必填）',
       deDecisionRecorded: '已记录本次决定。',
       deDecisionUnknown: '无法确认本次决定，请到原会话查看。',
+      deDecisionSettled: '该票已失效或已被处理，本次点击未生效。',
       deOpenSession: '打开会话',
     })
 
@@ -261,6 +264,7 @@ window.__ModuleLoader__.load({
       deFeedback: 'Feedback (required when returning)',
       deDecisionRecorded: 'Decision recorded.',
       deDecisionUnknown: 'The decision could not be confirmed. Check the original session.',
+      deDecisionSettled: 'This ticket was already handled or has expired; this click had no effect.',
       deOpenSession: 'Open session',
     })
 
@@ -354,8 +358,50 @@ window.__ModuleLoader__.load({
         refreshing: false, refreshResult: null, feedback: null })
       let state = empty()
       let read = null
+      let expiryTimer = null
       const writes = new Map()
       const update = patch => { state = { ...state, ...patch }; publish(state) }
+      const expiresAtOf = item => typeof item?.expiresAt === 'number' && Number.isFinite(item.expiresAt) ? item.expiresAt : null
+      const clearExpiry = () => {
+        if (expiryTimer !== null) clearTimeout(expiryTimer)
+        expiryTimer = null
+      }
+      // 过期清理只碰过期行自己的状态：pending 行、它的草稿、在途/未定标记。
+      // 其它行、其它草稿和全局 feedback 一律保持原样。
+      const pruneExpired = (now = Date.now()) => {
+        const expired = new Set()
+        for (const item of state.pending) {
+          const at = expiresAtOf(item)
+          if (at !== null && at <= now) expired.add(item.id)
+        }
+        if (expired.size === 0) return false
+        update({
+          pending: state.pending.filter(item => !expired.has(item.id)),
+          drafts: Object.fromEntries(Object.entries(state.drafts).filter(([id]) => !expired.has(id))),
+          acting: state.acting.filter(id => !expired.has(id)),
+          uncertain: state.uncertain.filter(id => !expired.has(id)),
+        })
+        return true
+      }
+      // 到期即移除，不等 5s 轮询；下一次最近的到期时间重新挂表。服务端 listLive
+      // 也会剔除过期票，这里保证本地投影在两次读取之间不展示已失效的票。
+      const scheduleExpiry = () => {
+        clearExpiry()
+        if (state.phase !== 'ready' || state.pending.length === 0) return
+        let next = Infinity
+        for (const item of state.pending) {
+          const at = expiresAtOf(item)
+          if (at !== null && at < next) next = at
+        }
+        if (!Number.isFinite(next)) return
+        const delay = Math.max(1, Math.min(next - Date.now(), 2_147_483_647))
+        expiryTimer = setTimeout(() => {
+          expiryTimer = null
+          pruneExpired()
+          scheduleExpiry()
+        }, delay)
+        expiryTimer?.unref?.()
+      }
       const begin = () => {
         const controller = new AbortController()
         const timer = setTimeout(() => controller.abort(), 10_000)
@@ -373,6 +419,7 @@ window.__ModuleLoader__.load({
       }
       const reset = () => {
         cancelRead()
+        clearExpiry()
         const previous = [...writes.values()]
         writes.clear()
         for (const request of previous) request.cancel()
@@ -427,9 +474,17 @@ window.__ModuleLoader__.load({
             }
             if (payload.actions !== undefined && !Array.isArray(payload.actions)) throw new Error('Invalid consent actions')
             const actions = payload.actions === undefined ? DE_LEGACY_ACTIONS : DE_ACTIONS.filter(action => payload.actions.includes(action))
-            const drafts = actions.includes('return') ? Object.fromEntries(Object.entries(state.drafts).filter(([id]) => ids.has(id))) : {}
-            update({ phase: 'ready', pending: payload.pending, actions, drafts, lastSuccessAt: Date.now(), refreshing: false,
-              uncertain: state.uncertain.filter(id => ids.has(id)), refreshResult: request.manual ? 'success' : null })
+            // 过期票即便出现在 payload 里也不进入投影，且只丢弃它自己的草稿。
+            const now = Date.now()
+            const pending = payload.pending.filter(item => {
+              const at = expiresAtOf(item)
+              return at === null || at > now
+            })
+            const visible = new Set(pending.map(item => item.id))
+            const drafts = actions.includes('return') ? Object.fromEntries(Object.entries(state.drafts).filter(([id]) => visible.has(id))) : {}
+            update({ phase: 'ready', pending, actions, drafts, lastSuccessAt: now, refreshing: false,
+              uncertain: state.uncertain.filter(id => visible.has(id)), refreshResult: request.manual ? 'success' : null })
+            scheduleExpiry()
             // 共享给所有等待者的是同一个 payload 对象；失败/隐藏路径解析 undefined。
             return payload
           } catch {
@@ -457,6 +512,7 @@ window.__ModuleLoader__.load({
         writes.set(id, request)
         update({ acting: [...writes.keys()], feedback: null })
         let confirmed = false
+        let alreadySettled = false
         try {
           const response = await ownerFetch(request, {
             method: 'POST', headers: { 'content-type': 'application/json' }, body,
@@ -466,6 +522,12 @@ window.__ModuleLoader__.load({
           if (response.ok) {
             const receipt = await response.json()
             confirmed = !request.signal.aborted && receipt?.ok === true && receipt.id === id && receipt.action === action
+          } else if (response.status === 404) {
+            // 首达结算的另一侧（另一窗口/手机/原会话）已经处理了这张票：DE 的
+            // decideFromPanel 找不到 live 票据，固定回 404 + unknown request or action。
+            // 这与响应丢失（未知）和队列被禁用（409）是不同结论，必须落成确定结果。
+            const failure = await response.json().catch(() => null)
+            alreadySettled = !request.signal.aborted && failure?.error === DE_ALREADY_SETTLED
           }
         } catch { /* A lost response leaves the outcome unknown until the owner can be read again. */ }
         finally { request.finish() }
@@ -477,9 +539,15 @@ window.__ModuleLoader__.load({
           ...(confirmed ? {
             pending: state.pending.filter(item => item.id !== id),
             drafts: Object.fromEntries(Object.entries(state.drafts).filter(([key]) => key !== id)),
+          } : alreadySettled ? {
+            // 该票已失效：只移除这一行及其草稿，不改动其他行/草稿。
+            pending: state.pending.filter(item => item.id !== id),
+            drafts: Object.fromEntries(Object.entries(state.drafts).filter(([key]) => key !== id)),
+            uncertain: state.uncertain.filter(key => key !== id),
           } : { uncertain: [...state.uncertain, id] }),
-          feedback: confirmed ? 'recorded' : 'unknown',
+          feedback: confirmed ? 'recorded' : alreadySettled ? 'settled' : 'unknown',
         })
+        scheduleExpiry()
         await load()
         return confirmed
       }
@@ -1218,7 +1286,8 @@ window.__ModuleLoader__.load({
           ? t('deNeverSynced') : `${t('deLastSync')} ${time(source.lastSuccessAt)}`),
       h('p', { className: 'dn-note', role: 'status' }, status ? t(status) : null),
       h('p', { className: 'dn-note', role: 'status' }, source.feedback === 'recorded' ? t('deDecisionRecorded')
-        : source.feedback === 'unknown' ? t('deDecisionUnknown') : null),
+        : source.feedback === 'settled' ? t('deDecisionSettled')
+          : source.feedback === 'unknown' ? t('deDecisionUnknown') : null),
       source.phase === 'ready' && source.pending.length === 0 ? h('p', { className: 'dn-empty' }, t('deNoApprovals')) : null,
       ...source.pending.map(item => {
         const acting = source.acting.includes(item.id)

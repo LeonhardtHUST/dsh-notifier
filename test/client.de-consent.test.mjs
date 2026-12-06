@@ -343,7 +343,7 @@ test('Native DE owner receipts prevent old reads from restoring a decided row', 
   owner.externalDecision('id-b', 'approve')
   assert.equal(await controller.settleDeConsent('id-b', 'reject'), false)
   assert.deepEqual(ids(consent()), [])
-  assert.equal(consent().feedback, 'unknown', 'a disappeared item does not identify a winner')
+  assert.equal(consent().feedback, 'settled', 'an owner-side 404 is a definite first-settle loss, not an unknown outcome')
   assert.equal(await controller.settleDeConsent('id-b', 'approve'), false)
   assert.deepEqual([...owner.decisions], [['id-a', 'reject'], ['id-b', 'approve']])
 })
@@ -434,4 +434,57 @@ test('Native DE retains ticket-scoped feedback through refresh and failure and f
   await controller.refreshDeConsent()
   assert.deepEqual(Object.keys(consent().drafts), [])
   assert.equal(view(), null)
+})
+
+async function eventually(predicate, timeout = 2000) {
+  const started = Date.now()
+  while (!predicate()) {
+    if (Date.now() - started > timeout) throw new Error('condition was not reached in time')
+    await new Promise(done => setTimeout(done, 10))
+  }
+}
+
+test('Native DE turns an owner-side 404 into a definite first-settle loss and never re-submits the ticket', async t => {
+  const owner = fixture([ticket('id-a', 'session-a'), ticket('id-b', 'session-b')])
+  owner.actions = ['approve', 'reject', 'return']
+  const { controller, consent, ui } = setup(t, owner)
+  await controller.refreshDeConsent()
+  controller.writeDeDraft('id-a', 'draft that loses the race')
+  controller.writeDeDraft('id-b', 'draft that must survive')
+  owner.externalDecision('id-a', 'approve')
+  assert.equal(await controller.settleDeConsent('id-a', 'reject'), false)
+  assert.equal(consent().feedback, 'settled', 'the already-handled 404 is reported as a definite result')
+  assert.deepEqual(ids(consent()), ['id-b'])
+  assert.deepEqual(Object.keys(consent().drafts), ['id-b'])
+  assert.equal(consent().drafts['id-b'], 'draft that must survive')
+  assert.deepEqual([...consent().uncertain], [], 'a definite loss is not an unknown outcome')
+  assert.equal(owner.calls.filter(call => call.method === 'POST').length, 1)
+  const section = ui.DeConsentSection({ source: consent(), controller, t: key => key })
+  assert.match(flatten(section), /deDecisionSettled/)
+  assert.equal(await controller.settleDeConsent('id-a', 'approve'), false, 'the removed ticket cannot be submitted again')
+  assert.equal(owner.calls.filter(call => call.method === 'POST').length, 1)
+})
+
+test('Native DE drops an expired ticket on time and keeps every other row and draft', async t => {
+  const owner = fixture([
+    { ...ticket('id-a', 'session-a'), expiresAt: Date.now() + 300 },
+    ticket('id-b', 'session-b'),
+  ])
+  owner.actions = ['approve', 'reject', 'return']
+  const { controller, consent, ui } = setup(t, owner)
+  await controller.refreshDeConsent()
+  controller.writeDeDraft('id-a', 'expiring draft')
+  controller.writeDeDraft('id-b', 'draft that must survive')
+  assert.deepEqual(ids(consent()), ['id-a', 'id-b'])
+  await eventually(() => !ids(consent()).includes('id-a'))
+  assert.deepEqual(ids(consent()), ['id-b'])
+  assert.deepEqual(Object.keys(consent().drafts), ['id-b'])
+  assert.equal(consent().drafts['id-b'], 'draft that must survive')
+  assert.equal(consent().feedback, null, 'expiry cleanup does not touch the shared feedback')
+  assert.deepEqual([...consent().acting], [])
+  assert.deepEqual([...consent().uncertain], [])
+  assert.equal(await controller.settleDeConsent('id-a', 'approve'), false)
+  assert.equal(owner.calls.filter(call => call.method === 'POST').length, 0)
+  const section = ui.DeConsentSection({ source: consent(), controller, t: key => key })
+  assert.equal(collect(section, node => node.type === 'article').length, 1)
 })
