@@ -2,7 +2,7 @@
 
 这是人类和 agent 的导航页。每个问题尽量只指向一个权威来源；运行时真相仍是 `src/` 与 `test/`，版本真相是 `package.json`。
 
-> 当前发布线：`@leonhardthust/dsh-notifier@0.16.0`（2026-12-06 从 `main` 发布；宿主声明仍为精确 DSH `0.2.2-rc.5`）。上一版 `0.15.1` 的 tag `v0.15.1` → `8961617` 保持不变；registry / tag / GitHub Release 的最终回读见 [memory/project-state.md](memory/project-state.md)。`main` 是唯一长期分支。已认证界面和系统通知动作的真机证据仍单独记录。
+> 当前发布线：`@leonhardthust/dsh-notifier@0.16.0` 已发布（2026-12-06；tag `v0.16.0` → `bc95cc5`，GitHub Release 与 npm latest 均已回读确认，宿主声明仍为精确 DSH `0.2.2-rc.5`）。上一版 `0.15.1` 的 tag `v0.15.1` → `8961617` 保持不变。`main` 是唯一长期分支。已认证界面和系统通知动作的真机证据仍单独记录。
 
 ## 当前基线
 

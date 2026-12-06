@@ -10,7 +10,7 @@
 
 ## 任务状态 type:state
 
-- `0.16.0` 待发布（2026-12-06，从 `main` 经 OIDC 工作流）：版本线包含决策引擎审批首页、Provider v1 聚合、审批列表并发与过期修复、原生提问截流修复。发布后的 npm 版本 / tag 提交 / 工作流结论以 `docs/memory/project-state.md` 的 registry 回读为准；上一版 `0.15.1`（tag `v0.15.1` → `8961617`）保持原样，不重打 tag。
+- `0.16.0` 已发布（2026-12-06）：tag `v0.16.0`（annotated，tag 对象 `d155b01` → 提交 `bc95cc5`），[GitHub Release](https://github.com/LeonhardtHUST/dsh-notifier/releases/tag/v0.16.0)，npm latest `0.16.0`（340 文件，SHA-512 与工作流 publish 日志一致）。OIDC 首发成功并带 provenance（logIndex 4280982013），仅发布后即时 registry 校验因 npm 处理延迟失败；注册表就绪后重跑该 job 通过，未重复发布。版本线包含决策引擎审批首页、Provider v1 聚合、审批列表并发与过期修复、原生提问截流修复；上一版 `0.15.1`（tag `v0.15.1` → `8961617`）保持原样，未重打 tag。
 - 宿主要求已从精确 `0.2.2-rc.3` 迁到精确 `0.2.2-rc.5`（本机安装的 Desktop 版本，Cordis 4.1.0）。未改动 `src/`、`client.js`，未增加运行时依赖、监听端口或鉴权方式。
 - 仓库收敛为单一主线：`main` 是唯一长期分支，`dev` 与全部 `codex/*` 分支已在本地和 `origin` 删除。分歧历史保留为 tag `archive/v0.13.1-release`、`archive/core-distillation-v015`、`archive/thewolfwalker-patch-2`。
 
