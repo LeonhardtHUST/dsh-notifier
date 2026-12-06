@@ -12,6 +12,9 @@
 //    回执提示 + 重发选项，保持待决可再答
 //  - P5 裁决后终态化：作答/超时后卡片 patch 终态（去按钮、显结果）
 //  - P7 回调载荷永不携带选项文本：aq:<qKey>:<optIdx>:<token>（下标引用）
+//  - 可达性（v0.15.2）：能否截流宿主原生提问以**真实投递证据**为准——canReachAnyTarget()
+//    供拦截前预检（闸 A），askQuestions 的 onDelivery 回告供推送后回退（闸 B）。详见
+//    两个实现点的注释与 host/native-questions.mjs 的 waterfallHandler。
 //
 // 账本：store 键空间 'aq:'（与审批 'ap:' 隔离），行 = {
 //   question, options: [label], multiSelect, status: 'pending'|'resolved',
@@ -291,6 +294,76 @@ export function createQuestionBridge(deps, strings) {
     }
   }
 
+  // ---- v0.15.2 投递可达性证据（原生提问桥「不可达也截流」修复）----
+  // 缺陷：宿主原生提问桥原先只按「存在交互实例」判断能否截流。实例存在 ≠ 目标可达——
+  // 配对已撤销、目标 chat 该 bot 根本看不见（Telegram `chat not found`）时，桥仍接管，
+  // 推送全部失败后提问被本侧消费，桌面 survey 卡片随宿主超时一起消失。
+  // 修复的两道闸都在投递真值上，不再看对象是否存在：
+  //  闸 A（本文件 canReachAnyTarget）：没有任何 per-chat 目标、或全部目标都已被真实
+  //    投递失败证伪 → 拦截前就放弃接管，不建 aq: 行。
+  //  闸 B（askQuestions 的 onDelivery 回告 + host/native-questions 的裁决闸）：
+  //    首次尝试若无任何目标真正收到卡片回执或编号话术，立即把提问交还 GUI。
+  // 证据只在真实投递后写入：delivered=true = 最近一次确实送达；false = 最近一次失败。
+  // 未知目标一律视为可达（乐观），由闸 B 在首次失败时纠正——否则每次冷启动的第一个
+  // 提问都会在毫无证据的情况下被拒绝远程化，是另一种功能退化。
+  const TARGET_HEALTH_LIMIT = 64
+  // 失败证据的半衰期（审查 P2）：目标被证伪后若永久不复位，闸 A 就再也不会向它投递，
+  // 也就再没有机会写回成功证据——一次网络抖动 / Telegram 429 / 飞书启动期 client 未就绪
+  // （sendText false）会让该 chat 在**整个进程生命周期**内失去原生提问远程化能力。
+  // 因此失败证据只在这段窗口内有效，过期回到「未知」，最多每窗口乐观重试一次（一次
+  // 失败尝试的成本 = 一次发送，且闸 B 保证桌面卡片不受影响）。
+  const FAILED_EVIDENCE_TTL_MS = 5 * 60_000
+  const now = typeof deps.now === 'function' ? deps.now : Date.now
+  const targetHealth = new Map() // evidenceKey -> { delivered: boolean, at: number }
+  /** 证据键：渠道 + 账号 + 目标 chat（同渠道多 chat / 多 bot 账号各自独立判定）。 */
+  const healthKey = (channel, accountId, chatId) => `${String(channel ?? '')}\u0000${String(accountId ?? '')}\u0000${String(chatId ?? '')}`
+  /** 记录一次真实投递结果（仅卡片/文案确有送达或明确失败时调用；容量有界，最近一次为准）。 */
+  function noteTargetHealth(channel, accountId, chatId, delivered) {
+    try {
+      const key = healthKey(channel, accountId, chatId)
+      targetHealth.delete(key) // 重新插入 = 刷新 LRU 序
+      targetHealth.set(key, { delivered: delivered === true, at: Number(now()) || 0 })
+      while (targetHealth.size > TARGET_HEALTH_LIMIT) {
+        const oldest = targetHealth.keys().next().value
+        if (oldest === undefined) break
+        targetHealth.delete(oldest)
+      }
+    } catch { /* 证据记忆失败绝不影响投递 */ }
+  }
+  /** 该目标是否仍处于「被真实投递证伪」的有效窗口内（过期视为未知）。 */
+  function isDisproved(evidence, at) {
+    return evidence?.delivered === false && (at - evidence.at) < FAILED_EVIDENCE_TTL_MS
+  }
+
+  /**
+   * 拦截原生提问前的可达性预检（闸 A）：至少有**一个未被真实投递失败证伪的目标**。
+   *  - 无任何 per-chat 目标（未绑定成员 / 配对撤销 / 配置为空）→ false（必失败，不接管）；
+   *  - 全部目标都被真实投递证伪（卡片 null / sendText false）→ false（不接管）；
+   *  - 未知或最近一次成功 → true（可达；闸 B 兜首次尝试失败的情形）。
+   * remoteEnabled=false（Web-first 显式关闭远程推送）根本不推 IM，是否接管由 Web 面自决，
+   * 不做 IM 目标预检（保持既有 Web-first 行为不变）。
+   * 预检自身异常 → false：提问路径一律 fail-closed 交还桌面，绝不因预检抛错吞掉宿主提问。
+   * @returns {boolean}
+   */
+  function canReachAnyTarget() {
+    try {
+      if (!remoteEnabled) return true
+      const targets = []
+      for (const inbound of interactiveEntries()) {
+        // 与 pushQuestion 同一条目标解析链（绑定成员 → 通道配置清单 → 形状守卫）
+        const { kept } = guardTargets(inbound.channel, inbound.notifyTargets(), null)
+        for (const target of kept) {
+          targets.push({ channel: inbound.channel, accountId: inbound.accountId, chatId: String(target.chatId ?? '') })
+        }
+      }
+      if (targets.length === 0) return false
+      const at = Number(now()) || 0
+      return targets.some((target) => !isDisproved(targetHealth.get(healthKey(target.channel, target.accountId, target.chatId)), at))
+    } catch {
+      return false
+    }
+  }
+
   /** 推一个问题：选项卡片为主（单选按钮），编号文案只发卡片未送达的渠道（兜底）。 */
   async function pushQuestion(qKey, token, question, allowChats = null, isCancelled = null, meta) {
     const headline = t.cardTitle(String(question.question).slice(0, 60))
@@ -303,16 +376,20 @@ export function createQuestionBridge(deps, strings) {
     const options = question.options.map((option) => option.label)
     const isMulti = question.multiSelect === true
     const pushedTo = []
+    const hintedTargets = [] // 编号话术 per-chat 送达证据（hintTargets）
     const escalationTargets = []
     const escalationTargetKeys = new Set()
     const deliveredTypes = new Set() // 卡片已送达的通道类型：这些渠道不再重复教编号
     // issue #11：卡片未送达、但该问题目标用户已绑定此交互入站通道（kept 非空）的条目。
     // 这些通道的编号回复必须能命中（qq-bot 出站 ↔ qq 入站异名、wechat iLink 纯入站无出站都靠它）。
     const hintedInbound = []
-    const persistPushed = () => {
+    // 增量落盘已达成的 per-chat 送达证据（卡片 pushedTo + 编号话术 hintTargets）：
+    // 等待窗口先于推送结论结束时，闸 B 的时序兜底与推送异常分支都以账本里这份证据为准，
+    // 避免把「其实已经送达」误判成零成功。
+    const persistEvidence = () => {
       try {
         const row = ledger.get(qKey)
-        if (row !== undefined && setDurable(store, qKey, { ...row, pushedTo: [...pushedTo] }) !== true) {
+        if (row !== undefined && setDurable(store, qKey, { ...row, pushedTo: [...pushedTo], hintTargets: [...hintedTargets] }) !== true) {
           warn(`提问 ${qKey} 增量送达证据未落盘`)
         }
       } catch { /* 增量落账失败不致命，末尾整体落账兜底 */ }
@@ -348,8 +425,12 @@ export function createQuestionBridge(deps, strings) {
             chatSet.add(String(target.chatId))
           }
           deliveredTypes.add(inbound.channel)
-          persistPushed()
+          // 卡片送达 = 确凿的 per-chat 成功证据（messageId 是平台回执）。
+          noteTargetHealth(inbound.channel, inbound.accountId, target.chatId, true)
+          persistEvidence()
         }
+        // card === null 不作任何推断：它同时表示「无卡片形态（多选）」「群聊策略拦截」
+        // 「无客户端」「发送失败」四种情况，只有 sendText 的布尔结果才是无歧义的失败证据。
       }
       // issue #11：卡片未送达 + 目标用户已绑定 → 记录为待补编号话术的入站通道
       // （sendText 送达 + 目标补进 hintTargets）。只记 kept 非空的绑定通道，
@@ -381,7 +462,6 @@ export function createQuestionBridge(deps, strings) {
     // 已由出站文本送达的通道（同名 type，或别名对如 qq-bot↔qq）不再经入站重发；
     // 但渠道级 delivered 不能证明具体 chat 收到，因此不登记 hintTargets。
     const hintText = `${title}\n${content}\n\n${numberedHint(options, isMulti, t)}`
-    const hintedTargets = []
     for (const entry of hintedInbound) {
       // 取消/终态后不再补发编号话术（含 await 恢复后的下一轮 entry）。
       if (typeof isCancelled === 'function' && isCancelled() === true) break
@@ -398,8 +478,11 @@ export function createQuestionBridge(deps, strings) {
         if (coveredByOutbound) continue
         // 只记录 sendText 成功的目标（per-chat 送达证据，Control Core Step 1）
         const delivered = await entry.inbound.sendText(target.chatId, hintText).then((ok) => ok === true).catch(() => false)
+        // 编号话术是真实投递（成功/失败都是证据）：与卡片共用同一份可达性证据。
+        noteTargetHealth(entry.channel, entry.inbound.accountId, target.chatId, delivered)
         if (delivered) {
           hintedTargets.push({ channel: entry.channel, ...(entry.inbound.accountId === undefined ? {} : { accountId: String(entry.inbound.accountId ?? '') }), chatId: target.chatId, userId: target.userId })
+          persistEvidence() // 增量落盘：等待先结束时时序兜底要能看到已送达的编号话术
         }
       }
     }
@@ -985,6 +1068,26 @@ export function createQuestionBridge(deps, strings) {
       ? { category: 'session.survey', sessionId: session.id, sessionTitle: deps.sessionTitleOf?.(session), remoteOnly: true }
       : undefined
     const canSendRemote = () => notifier?.canSendRemote?.(delivery) !== false
+    /**
+     * 投递裁决回告（闸 B）：仅在**真实推送尝试结束后**回告「本次是否有任何目标真正收到」。
+     * 宿主原生提问桥用它在零成功投递时立即把提问交还 GUI，绝不占着 race 消耗宿主超时。
+     * 未尝试推送的情形（remoteEnabled=false 的 Web-first、会话静音、已终态不再投递）
+     * 一律不回告——那种情况没有可判定的投递真值，桥体保持既有 race 行为。
+     * 多问批次按第一问的真值裁决（桥体只认首次回告）：第一问零成功即整体交还 GUI，
+     * 第一问送达则保持既有「逐问推送、逐问作答」语义。
+     * 回告失败绝不影响提问主流程。
+     */
+    const reportDelivery = (info) => {
+      if (typeof execContext?.onDelivery !== 'function') return
+      try { execContext.onDelivery(info) } catch { /* 回告失败不致命 */ }
+    }
+    /** 账本里已增量落盘的 per-chat 送达证据（卡片 / 编号话术）是否存在。 */
+    const persistedDeliveryEvidence = (key) => {
+      const row = ledger.get(key)
+      const cards = Array.isArray(row?.pushedTo) ? row.pushedTo : []
+      const hints = Array.isArray(row?.hintTargets) ? row.hintTargets : []
+      return cards.length > 0 || hints.length > 0
+    }
     for (const question of questions) {
       if (disposed || execContext.signal?.aborted === true) {
         results.push({ question: String(question?.question ?? ''), answered: false, reason: 'stopped' })
@@ -1051,9 +1154,13 @@ export function createQuestionBridge(deps, strings) {
         let pushedTo = []
         let hintTargets = []
         let escalationTargets = []
+        // 本轮推送尝试是否已有结论（送达证据已回告 / 明确不推）。等待结束时仍为 false
+        // 表示投递还没启动（webFirstMs 长于 timeoutMs）或在途挂起——见下方时序兜底。
+        let pushSettled = false
         const runPush = async () => {
-          if (deliverySettled || !canSendRemote()) return // 取消/终态或策略不允许时不再启动投递
+          if (deliverySettled || !canSendRemote()) { pushSettled = true; return } // 取消/终态或策略不允许时不再启动投递
           const pushResult = await pushQuestion(qKey, token, question, allowChats, () => deliverySettled || !canSendRemote(), delivery)
+          pushSettled = true
           // 临界窗口：终态先到（用户在 webFirstMs 边缘作答）——pushedTo 仍落账，供
           // markResolved 更新已推卡片；但不再启动 Stage 2 升级。
           pushedTo = pushResult.pushedTo
@@ -1062,6 +1169,17 @@ export function createQuestionBridge(deps, strings) {
           if (rowNow !== undefined && setDurable(store, qKey, { ...rowNow, pushedTo, hintTargets }) !== true) {
             warn(`提问 ${qKey} 最终送达证据未落盘`)
           }
+          // 闸 B：真实推送尝试已完成——回告「本次是否真有目标收到」。零成功时宿主原生
+          // 提问桥立即交还 GUI（此前缺陷：全部失败也照样占着 race，桌面卡片随超时消失）。
+          // 只认 per-chat 证据（卡片 messageId / 编号话术 sendText 成功）：它们与
+          // handleCardAction / handleNumberedReply 接受作答的证据集合同一份——渠道级
+          // 出站 delivered 不能证明某个 chat 收到，更不能证明有人能作答，故不计入。
+          // 迟到投递同样回告：那是本次尝试的真值，与终态在不在无关。
+          reportDelivery({
+            attempted: true,
+            delivered: (Array.isArray(pushedTo) && pushedTo.length > 0)
+              || (Array.isArray(hintTargets) && hintTargets.length > 0),
+          })
           if (deliverySettled) {
             // 迟到成功投递与终态和解——wait 结算时这些卡还不在 pushedTo，
             // 早先的 markResolved 没见过它们。按行终态选话术补一次卡片编辑（best-effort；
@@ -1093,7 +1211,12 @@ export function createQuestionBridge(deps, strings) {
         // 投递，迟到成功由 runPush 收尾路径按行终态和解；推送异常只告警不代答，问题
         // 仍由 Web/超时路径收束（与延迟推送一致的 fail-closed）。
         const launchPush = () => {
-          runPush().catch((error) => warn(`Stage 1 推送异常: ${error instanceof Error ? error.message : String(error)}`))
+          runPush().catch((error) => {
+            // 推送本身抛错：以账本里已落盘的送达证据为准回告（在已送达一张卡之后抛错，
+            // 绝不能误报零成功——那会把已送达的行当作交还 GUI 而终结掉）。
+            reportDelivery({ attempted: true, delivered: persistedDeliveryEvidence(qKey) })
+            warn(`Stage 1 推送异常: ${error instanceof Error ? error.message : String(error)}`)
+          })
         }
         if (remoteEnabled) {
           if (webFirstMs > 0) pushTimer = setTimeout(launchPush, webFirstMs)
@@ -1104,6 +1227,16 @@ export function createQuestionBridge(deps, strings) {
           try { signal.removeEventListener('abort', onAbort) } catch { /* 移除失败不致命 */ }
         }
         cancelDelivery()
+        // 闸 B 时序兜底：等待已结束，而本轮推送还没给出结论（webFirstMs 长于 timeoutMs，
+        // 或发送在途/挂起）——以账本里已增量落盘的送达证据为准回告：一张卡都没送达就是
+        // 「此刻零成功投递」，原生桥据此把提问交还 GUI，桌面卡片不随宿主超时消失。
+        // 只在 remoteEnabled=true 时回告：remoteEnabled=false 的 Web-first 与「会话静音」
+        // 是明确的「只走 Web 面」策略，保持既有 race 语义不变（不推 IM 不是投递失败）。
+        if (!pushSettled && remoteEnabled) {
+          // 以账本里已增量落盘的两类 per-chat 证据为准（卡片 pushedTo + 编号话术 hintTargets）：
+          // 只要有其中一个目标确实收到，就仍然算「有人能作答」，不交还 GUI。
+          reportDelivery({ attempted: true, delivered: persistedDeliveryEvidence(qKey) })
+        }
         const rowAfterWait = ledger.get(qKey)
         if (rowAfterWait?.decision === 'terminated') {
           await markResolved(rowAfterWait?.pushedTo ?? pushedTo ?? [], finalTextOf(rowAfterWait))
@@ -1170,7 +1303,7 @@ export function createQuestionBridge(deps, strings) {
     escalation.dispose()
   }
 
-  return { askQuestions, decide, decideTrusted, adminPending, adminSettle, pendingAgentIds, attach, dispose, handleCardAction }
+  return { askQuestions, decide, decideTrusted, adminPending, adminSettle, pendingAgentIds, attach, dispose, handleCardAction, canReachAnyTarget }
 }
 
 /** 校验并归一 ask_user 工具参数；违规返回 { ok:false, reason }。 */

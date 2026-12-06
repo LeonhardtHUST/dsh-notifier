@@ -760,12 +760,18 @@ export function apply(ctx, config = {}) {
         // 炸装配；(b) attach 不再依赖静态 inject 声明（cordis 4.0.2 required-inject 会在
         // 宿主缺 userQuestions 服务时让整插件拒绝加载、通知全哑），改用 ctx.inject 运行时
         // 可选依赖——服务就绪才激活，宿主无该服务时桥静默 unsupported、其余能力照常。
-        // canDeliver：入站交互通道空表时拦截器不截流（GUI-only 行为与未装插件一致）。
+        // canDeliver：能否截流以**目标可达**为准，不再只看「实例表非空」——目标不可达时
+        // 占住 race 只会让提问既没推到手机、又随宿主超时从桌面消失（v0.15.2 修复）。
+        // canReachAnyTarget()：无 per-chat 目标（未绑定 / 配对撤销）或全部目标都被真实
+        // 投递证伪 → 不接管，原样 downstreamOnce()，桌面卡片照常出现；未知或最近成功 →
+        // 接管，再由推送后的投递裁决闸（零成功即交还 GUI）兜底。
+        // 空表守卫保留：无入站通道 = 无手机面，行为与未装插件逐字节一致。
         nativeBridge = createNativeQuestionBridge({
           ctx,
           questionBridge: questionsBridge,
           logger,
-          canDeliver: () => Array.isArray(interactiveRaw) && interactiveRaw.length > 0,
+          canDeliver: () => Array.isArray(interactiveRaw) && interactiveRaw.length > 0
+            && questionsBridge?.canReachAnyTarget?.() === true,
           claimRemoteAttention: resolved.questions.remoteEnabled === false ? undefined : claimRemoteAttention,
         })
         disposers.push(() => nativeBridge.dispose())

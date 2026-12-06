@@ -11,7 +11,8 @@
 //    拦截器 `{ prepend: true, global: true }` 注册：prepend 保证先于 GUI answerer
 //    收到请求（双面同时活跃），global 绕过 scopeTarget 作用域过滤（同 #28 教训）。
 //  - `registerProvider`：**仅 future/legacy feature probe**（若未来宿主提供才走），
-//    不是当前 seam，也不作为能力宣称依据。
+//    不是当前 seam，也不作为能力宣称依据。可达性两道闸（见下）只挂在 waterfall 上；
+//    provider 路径是直连 hostAsk 的 future seam，当前宿主不提供，故不在此列。
 //  - `ask_user_question` 工具是另一层：官方 tool package 注入 tools + userQuestions
 //    后注册，属 preset/TUI composition；「ctx.userQuestions 存在」不推出「当前 Agent
 //    看得到官方 ask_user_question」。故本插件保留自有 `ask_user` fallback，且不读
@@ -36,6 +37,12 @@
 import { detectQuestionsMode, readUserQuestions } from './capability.mjs'
 
 const isRecord = (value) => typeof value === 'object' && value !== null
+
+/**
+ * router 的投递裁决是否为「尝试过但零成功」（闸 B 的触发条件）。
+ * 只认 attempted=true：未尝试推送（Web-first / 会话静音）没有可判定的投递真值。
+ */
+const isZeroDeliveryVerdict = (verdict) => verdict?.attempted === true && verdict?.delivered !== true
 
 /**
  * 把原生 AskUserQuestionOption 归一为 aq 桥的选项标签；description 拼进上下文避免丢信息。
@@ -75,7 +82,11 @@ export function createNativeQuestionBridge(deps = {}) {
   let attachError = null // 注册失败码（如 DUPLICATE_PROVIDER），capabilities/snapshot 用
   let attachMode = null // 'provider' | 'waterfall' | null（capabilities.mode 用）
 
-  /** deps.canDeliver：入站交互通道是否就绪（空表 = 无手机面，拦截器不截流）。 */
+  /**
+   * deps.canDeliver：能否把提问接走（拦截器不截流 = 宿主桌面卡片照常出现）。
+   * v0.15.2 起判定的是「至少一个目标可达」，不再只是「存在交互实例」——装配点把
+   * 实例表检查与 questionBridge.canReachAnyTarget()（真实投递证据预检）组合传入。
+   */
   const canDeliver = typeof deps.canDeliver === 'function' ? deps.canDeliver : () => true
 
   /**
@@ -161,10 +172,18 @@ export function createNativeQuestionBridge(deps = {}) {
    *    请求的后续问题不再开（router 循环头 aborted 检查）。绝不迟推卡。
    *  - 下游先 reject（GUI answerer 异常 / headless 宿主无 answerer 的 NO_PROVIDER）
    *    → 不判死整场 race：下游转为永不 settle，等手机/管理台作答兜底。
-   *  - 空请求 / 无入站交互通道（canDeliver 假）→ 原样透传 next()，GUI-only 宿主
-   *    行为与未装本插件时完全一致。
+   *  - 空请求 / 无入站交互通道 / 无任何可达目标（canDeliver 假）→ 原样透传 next()，
+   *    GUI-only 宿主行为与未装本插件时完全一致。
    * next() 至多调用一次（nextCalled 哨兵）；拦截器任何异常透传下游或返回空答案，
    * 绝不让宿主提问被静默吞掉。
+   *
+   * 投递裁决闸（v0.15.2「不可达也截流」修复，闸 B）：接管后**只有当本次推送确实有
+   * 目标收到卡片/编号时才继续持有 race**。router 经 `onDelivery` 回告
+   * `{ attempted, delivered }`（两个时点：真实推送尝试结束；等待结束时推送仍无结论），
+   * 零成功投递 → 立即 abort 本侧（清延迟推卡、终结 aq: 行、abandon 等待）并把下游答案
+   * 交还宿主——桌面 survey 卡片照常存在，用户不再面对「既没推到手机、桌面也被吞掉」。
+   * 明确不推 IM 的策略（remoteEnabled=false 的 Web-first / 会话静音）不回告，保持既有 race。
+   * 与 P2 无关：超时仍永不代答（未作答 → selected 空）；裁决闸只决定谁持有提问。
    */
   function waterfallHandler(request, next) {
     let nextCalled = false
@@ -177,8 +196,16 @@ export function createNativeQuestionBridge(deps = {}) {
       if (questions.length === 0 || canDeliver() !== true) return downstreamOnce()
       // 拦截器范围取消信号：GUI 先答时 abort（收尾语义全部在 askQuestions 侧落地）。
       const controller = new AbortController()
+      // 投递裁决（闸 B）：router 推送尝试结束后回告一次；未回告 = 不推 IM，保持既有 race。
+      let resolveVerdict = null
+      const deliveryVerdict = new Promise((resolve) => { resolveVerdict = resolve })
+      const onDelivery = (info) => {
+        try {
+          resolveVerdict(isRecord(info) ? info : { attempted: true, delivered: false })
+        } catch { /* 裁决回告失败不致命 */ }
+      }
       // hostAsk 全捕获（内部 catch → 空答案），此处再兜一层防御：绝不让 race 因本侧 reject。
-      const telegramAnswer = Promise.resolve().then(() => hostAsk(request, { signal: controller.signal }))
+      const telegramAnswer = Promise.resolve().then(() => hostAsk(request, { signal: controller.signal, onDelivery }))
         .catch(() => ({ answers: (Array.isArray(request?.questions) ? request.questions : [])
           .map((question) => ({ id: String(question?.id ?? ''), selected: [] })) }))
       const downstream = downstreamOnce()
@@ -187,17 +214,41 @@ export function createNativeQuestionBridge(deps = {}) {
       // headless NO_PROVIDER）不判死提问，手机/管理台仍可作答。
       downstream.catch(() => { /* race 输家，无需处理 */ })
       let downstreamWon = false
-      return Promise.race([
-        telegramAnswer,
-        downstream.then(
-          (value) => { downstreamWon = true; return value },
-          () => new Promise(() => { /* 下游失败：悬置，等本侧答案 */ }),
-        ),
-      ]).then((winner) => {
-        if (downstreamWon) {
-          try { controller.abort() } catch { /* 已终结则忽略 */ }
+      const downstreamRaced = downstream.then(
+        (value) => { downstreamWon = true; return value },
+        () => new Promise(() => { /* 下游失败：悬置，等本侧答案或投递裁决 */ }),
+      )
+      // GUI 先答（任一时点）后撤销本侧：清延迟投递、终结 aq 行、abandon 等待。
+      const abortRemote = () => {
+        if (downstreamWon !== true) return
+        try { controller.abort() } catch { /* 已终结则忽略 */ }
+      }
+      const remoteRaced = telegramAnswer.then((value) => ({ surface: 'remote', value }))
+      const desktopRaced = downstreamRaced.then((value) => ({ surface: 'desktop', value }))
+      const verdictRaced = deliveryVerdict.then((value) => ({ surface: 'verdict', value }))
+      return Promise.race([remoteRaced, desktopRaced, verdictRaced]).then((first) => {
+        if (first.surface === 'desktop') {
+          abortRemote()
+          return first.value
         }
-        return winner
+        if (first.surface === 'remote') {
+          // 本侧（手机/管理台）先给结论：按首达采纳上交。零成功投递的情形不会走到这里
+          // ——router 的时序兜底会在等待结束时先回告零成功（见 router askQuestions），
+          // 裁决闸因此在同一时序上先于本侧结果。
+          return first.value
+        }
+        if (isZeroDeliveryVerdict(first.value)) {
+          // 零成功投递：交还 GUI。先撤销本侧（清延迟投递 / 终结 aq 行 / abandon 等待），
+          // 再把下游答案作为宿主答案。下游若 reject（headless 无 answerer），如实上抛
+          // ——与「未安装本插件」的宿主行为逐字节一致，绝不伪装成已作答。
+          try { controller.abort() } catch { /* 已终结则忽略 */ }
+          return downstream
+        }
+        // 确实有目标收到了卡片/文案：继续既有 race（首达采纳，超时返回未作答）。
+        return Promise.race([remoteRaced, desktopRaced]).then((winner) => {
+          abortRemote()
+          return winner.value
+        })
       })
     } catch (error) {
       warn(`waterfall 拦截器异常: ${error instanceof Error ? error.message : String(error)}`)

@@ -1,6 +1,6 @@
 # dsh-notifier 当前交接快照
 
-更新时间：2026-12-04。维护 fork：`LeonhardtHUST/dsh-notifier`；npm：`@leonhardthust/dsh-notifier`。上游署名与历史发布保持不变。
+更新时间：2026-12-06。维护 fork：`LeonhardtHUST/dsh-notifier`；npm：`@leonhardthust/dsh-notifier`。上游署名与历史发布保持不变。
 
 ## 云端候选
 
@@ -16,11 +16,12 @@
 
 | 项目 | 0.15.1 基线 |
 | --- | --- |
-| 测试 | `npm test` **2231 tests**（2230 通过，0 失败，1 个 Windows symlink 跳过） |
+| 测试 | `npm test` **2231 tests**（2230 通过，0 失败，1 个 Windows symlink 跳过）；未发布开发线当前 **2274/2274**（隔离 `DSH_HOME`） |
 | 宿主冒烟 | `node test/host/harness.smoke.mjs` 对 rc.5 **19/19** |
 
 ## 本轮改动 type:progress
 
+- 原生提问桥「不可达也截流」修复（**未发布**，2026-12-06）：接管判定从「存在入站交互实例」改为**真实投递证据**。闸 A（`questions.canReachAnyTarget()`）在没有 per-chat 目标或全部目标都被真实投递证伪时直接透传 `next()`，不建 `aq:` 行；闸 B（`askQuestions` 的 `onDelivery` 回告，推送结束或等待先结束两个时点）在零成功投递时立刻把提问交还 GUI 并终结该行。推送成功时首达采纳与「超时永不代答」不变。证据见 [工作记录](.agents/workstreams/native-question-reachability.md)；未做真机 provider 验证（配置的 Telegram chat 对 bot 不可见）。
 - 声明面：`package.json` 的 `engines.dsh`、`@deepseek-ai/dsh-session` peer、`dshWorkshop.compatibility.dshVersions` 同步为 `0.2.2-rc.5`；版本升到 `0.15.1`，admin UI 角标同步。
 - `docs/compatibility-matrix.md`：rc.5 升为 verified 行，rc.3 降为未复验行；22 条宿主 seam 按 rc.5 源码逐条重写证据与行号；升级指南 rc.3→rc.5 区间两条均判定与本插件无关；机器可读块与守卫脚本对齐。
 - 用户文档与安装/诊断提示词中的宿主版本声明全部改为 rc.5（README、guide、AI_INSTALL、DIAGNOSTICS、TROUBLESHOOTING、KNOWLEDGE_BASE、OPERATIONS、PLUGINS）。带日期的历史证据保留 rc.3 原文。
