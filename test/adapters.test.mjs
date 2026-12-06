@@ -494,3 +494,41 @@ test('postJson: 超时抛 noRetry 错误（结果未知，不盲目重试，G-50
 
 // S-02：urlguard DNS 恒公网夹具（假域名不打真网，见 helpers/urlguard-public.mjs）
 import './helpers/urlguard-public.mjs'
+
+test('telegram: 400/401 的平台说明写进公开文案，才能自助修配置（429 不受影响）', async () => {
+  const originalFetch = globalThis.fetch
+  const send = () => telegram.send(telegram.resolve({ botToken: '123:ABC', chatId: '9291072116' }), MSG)
+  try {
+    // 最常见的一类：chat 不可达 / 没先给 bot 发过消息。
+    globalThis.fetch = async () => new Response(JSON.stringify({
+      ok: false, error_code: 400, description: 'Bad Request: chat not found',
+    }), { status: 400, headers: { 'content-type': 'application/json' } })
+    await assert.rejects(send, (error) => {
+      assert.equal(error.status, 400)
+      assert.equal(error.message, 'Telegram推送失败（HTTP 400）: Bad Request: chat not found')
+      assert.match(error.detail, /chat not found/)
+      return true
+    })
+
+    // token 失效也要说清是 Unauthorized，而不是只丢一个 401。
+    globalThis.fetch = async () => new Response(JSON.stringify({
+      ok: false, error_code: 401, description: 'Unauthorized',
+    }), { status: 401, headers: { 'content-type': 'application/json' } })
+    await assert.rejects(send, (error) => {
+      assert.match(error.message, /Telegram推送失败（HTTP 401）: Unauthorized/)
+      return true
+    })
+
+    // 多行/超长说明压成单行并截断，避免把正文带进公开文案。
+    globalThis.fetch = async () => new Response(JSON.stringify({
+      ok: false, error_code: 400, description: `Bad Request: line1\nline2 ${'x'.repeat(500)}`,
+    }), { status: 400, headers: { 'content-type': 'application/json' } })
+    await assert.rejects(send, (error) => {
+      assert.doesNotMatch(error.message, /\n/)
+      assert.ok(error.message.length < 260, `message too long: ${error.message.length}`)
+      return true
+    })
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+})
