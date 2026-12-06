@@ -10,19 +10,19 @@
 
 ## 任务状态 type:state
 
-- `0.15.1` 已发布：tag `v0.15.1` → `8961617`，[GitHub Release](https://github.com/LeonhardtHUST/dsh-notifier/releases/tag/v0.15.1)，npm latest `0.15.1`。registry tarball 334 文件，SHA-512 与本地 pack 一致；OIDC 首次发布成功，仅发布后即时校验因注册表传播失败，改判后重跑该 job 通过，未重复发布。
+- `0.16.0` 待发布（2026-12-06，从 `main` 经 OIDC 工作流）：版本线包含决策引擎审批首页、Provider v1 聚合、审批列表并发与过期修复、原生提问截流修复。发布后的 npm 版本 / tag 提交 / 工作流结论以 `docs/memory/project-state.md` 的 registry 回读为准；上一版 `0.15.1`（tag `v0.15.1` → `8961617`）保持原样，不重打 tag。
 - 宿主要求已从精确 `0.2.2-rc.3` 迁到精确 `0.2.2-rc.5`（本机安装的 Desktop 版本，Cordis 4.1.0）。未改动 `src/`、`client.js`，未增加运行时依赖、监听端口或鉴权方式。
 - 仓库收敛为单一主线：`main` 是唯一长期分支，`dev` 与全部 `codex/*` 分支已在本地和 `origin` 删除。分歧历史保留为 tag `archive/v0.13.1-release`、`archive/core-distillation-v015`、`archive/thewolfwalker-patch-2`。
 
-| 项目 | 0.15.1 基线 |
+| 项目 | 0.16.0 基线 |
 | --- | --- |
-| 测试 | `npm test` **2231 tests**（2230 通过，0 失败，1 个 Windows symlink 跳过）；未发布开发线当前 **2274/2274**（隔离 `DSH_HOME`） |
+| 测试 | `npm test` **2274 tests**（2274 通过，0 失败，0 跳过；隔离 `DSH_HOME`） |
 | 宿主冒烟 | `node test/host/harness.smoke.mjs` 对 rc.5 **19/19** |
 
 ## 本轮改动 type:progress
 
-- 原生提问桥「不可达也截流」修复（**未发布**，2026-12-06）：接管判定从「存在入站交互实例」改为**真实投递证据**。闸 A（`questions.canReachAnyTarget()`）在没有 per-chat 目标或全部目标都被真实投递证伪时直接透传 `next()`，不建 `aq:` 行；闸 B（`askQuestions` 的 `onDelivery` 回告，推送结束或等待先结束两个时点）在零成功投递时立刻把提问交还 GUI 并终结该行。推送成功时首达采纳与「超时永不代答」不变。证据见 [工作记录](.agents/workstreams/native-question-reachability.md)；未做真机 provider 验证（配置的 Telegram chat 对 bot 不可见）。
-- 声明面：`package.json` 的 `engines.dsh`、`@deepseek-ai/dsh-session` peer、`dshWorkshop.compatibility.dshVersions` 同步为 `0.2.2-rc.5`；版本升到 `0.15.1`，admin UI 角标同步。
+- 原生提问桥「不可达也截流」修复（随 `0.16.0` 发布，2026-12-06）：接管判定从「存在入站交互实例」改为**真实投递证据**。闸 A（`questions.canReachAnyTarget()`）在没有 per-chat 目标或全部目标都被真实投递证伪时直接透传 `next()`，不建 `aq:` 行；闸 B（`askQuestions` 的 `onDelivery` 回告，推送结束或等待先结束两个时点）在零成功投递时立刻把提问交还 GUI 并终结该行。推送成功时首达采纳与「超时永不代答」不变。证据见 [工作记录](.agents/workstreams/native-question-reachability.md)；未做真机 provider 验证（配置的 Telegram chat 对 bot 不可见）。
+- 声明面：`package.json` 的 `engines.dsh`、`@deepseek-ai/dsh-session` peer、`dshWorkshop.compatibility.dshVersions` 同步为 `0.2.2-rc.5`；版本升到 `0.16.0`，admin UI 角标与两个 README 元数据行同步。
 - `docs/compatibility-matrix.md`：rc.5 升为 verified 行，rc.3 降为未复验行；22 条宿主 seam 按 rc.5 源码逐条重写证据与行号；升级指南 rc.3→rc.5 区间两条均判定与本插件无关；机器可读块与守卫脚本对齐。
 - 用户文档与安装/诊断提示词中的宿主版本声明全部改为 rc.5（README、guide、AI_INSTALL、DIAGNOSTICS、TROUBLESHOOTING、KNOWLEDGE_BASE、OPERATIONS、PLUGINS）。带日期的历史证据保留 rc.3 原文。
 - 分支纪律：`AGENTS.md`、`docs/VERSIONING.md`、`docs/FORK_RELEASE.md`、`docs/RELAY_BOOTSTRAP_PROMPT.md`、`docs/ROADMAP.md`、`docs/OPERATIONS.md` 改为单 main 模型；`.github/workflows/ci.yml` 的 push 触发去掉 `dev`。
@@ -37,6 +37,6 @@
 
 ## 下一步 type:goal
 
-- 在单独测试环境从 npm 安装 `0.15.1`，重启 Desktop 确认「通知与控制」入口、一次出站通知与一次远程命令；真机证据仍单独记录。
+- 在单独测试环境从 npm 安装 `0.16.0`，重启 Desktop 确认「通知与控制」入口、一次出站通知、一次远程命令，以及一次「目标不可达时桌面 survey 卡片仍在」的真机回归（当前只有 mock waterfall + 真实 router 证据）；真机证据仍单独记录。
 - Linux GNOME/KDE 通知动作、Windows 通知点击与 macOS 纯文本回落仍是待补的真机缺口（见 `docs/memory/risks.md`）。
 - 下次宿主 prerelease 前进时同步改 manifest 三处 + 矩阵行 + 守卫测试；单版本字面量是精确匹配，漏改只会被静默跳过。

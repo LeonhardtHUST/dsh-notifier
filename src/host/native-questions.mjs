@@ -84,7 +84,7 @@ export function createNativeQuestionBridge(deps = {}) {
 
   /**
    * deps.canDeliver：能否把提问接走（拦截器不截流 = 宿主桌面卡片照常出现）。
-   * v0.15.2 起判定的是「至少一个目标可达」，不再只是「存在交互实例」——装配点把
+   * v0.16.0 起判定的是「至少一个目标可达」，不再只是「存在交互实例」——装配点把
    * 实例表检查与 questionBridge.canReachAnyTarget()（真实投递证据预检）组合传入。
    */
   const canDeliver = typeof deps.canDeliver === 'function' ? deps.canDeliver : () => true
@@ -177,7 +177,7 @@ export function createNativeQuestionBridge(deps = {}) {
    * next() 至多调用一次（nextCalled 哨兵）；拦截器任何异常透传下游或返回空答案，
    * 绝不让宿主提问被静默吞掉。
    *
-   * 投递裁决闸（v0.15.2「不可达也截流」修复，闸 B）：接管后**只有当本次推送确实有
+   * 投递裁决闸（v0.16.0「不可达也截流」修复，闸 B）：接管后**只有当本次推送确实有
    * 目标收到卡片/编号时才继续持有 race**。router 经 `onDelivery` 回告
    * `{ attempted, delivered }`（两个时点：真实推送尝试结束；等待结束时推送仍无结论），
    * 零成功投递 → 立即 abort 本侧（清延迟推卡、终结 aq: 行、abandon 等待）并把下游答案

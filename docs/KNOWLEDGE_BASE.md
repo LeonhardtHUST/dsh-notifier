@@ -2,12 +2,12 @@
 
 这是人类和 agent 的导航页。每个问题尽量只指向一个权威来源；运行时真相仍是 `src/` 与 `test/`，版本真相是 `package.json`。
 
-> 当前发布线：`@leonhardthust/dsh-notifier@0.15.1` 已发布（宿主兼容迁到 DSH `0.2.2-rc.5`）；tag `v0.15.1` 指向 `8961617`，npm latest 与 GitHub Release 均已确认。`main` 是唯一长期分支。已认证界面和系统通知动作的真机证据仍单独记录。
+> 当前发布线：`@leonhardthust/dsh-notifier@0.16.0`（2026-12-06 从 `main` 发布；宿主声明仍为精确 DSH `0.2.2-rc.5`）。上一版 `0.15.1` 的 tag `v0.15.1` → `8961617` 保持不变；registry / tag / GitHub Release 的最终回读见 [memory/project-state.md](memory/project-state.md)。`main` 是唯一长期分支。已认证界面和系统通知动作的真机证据仍单独记录。
 
 ## 当前基线
 
-- 当前发布线：**0.15.1**（2026-11-23，GitHub Release / npm latest / OIDC provenance 已确认），把宿主声明迁到精确 `0.2.2-rc.5` 并复核 22 条 seam；功能面沿用 0.15.0 的会话通知策略、会话静音、原生动作与可配置浮层；插件设置显示「消息通知 / Notification」。
-- 已发布基线测试：`2231` 项（本地 Windows 2230 pass，0 fail，1 symlink skip；隔离 `DSH_HOME`，Node test 并发上限 4）。历史 v0.14.2 为 `2175`，v0.14.1 为 `2137`，v0.14.0 为 `2084`。
+- 当前发布线：**0.16.0**（2026-12-06）。相对 0.15.1 新增：决策引擎审批首页与子票限制、Provider v1 授权聚合与回执校验、审批列表单飞/跨窗口结算/过期清理；修复原生提问「目标不可达也截流」（改为以真实投递证据预检 + 推送零成功即交还 GUI）。宿主声明仍为精确 `0.2.2-rc.5`。
+- 当前基线测试：`2274` 项（本地 Linux 全量 2274 pass，0 fail，0 skip；隔离 `DSH_HOME`，Node test 并发上限 4）。历史：v0.15.1 为 `2231`，v0.14.2 为 `2175`，v0.14.1 为 `2137`，v0.14.0 为 `2084`。
 - 运行时与兼容性继续以 `src/`、`test/` 及包 manifest 为准；实现验证不等于真机验收。
 - 单仓库 fork 模型：`LeonhardtHUST/dsh-notifier` 是维护和发布仓库，`main` 是唯一长期分支（开发与发布都在 main）；`THEWOLFWALKER/dsh-notifier` 是上游，自动同步只创建到 fork `main` 的审查 PR。
 - Awesome DSH / dshfind 是独立目录；其版本与描述刷新不属于 npm 发布流程。

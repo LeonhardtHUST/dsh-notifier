@@ -12,7 +12,7 @@
 //    回执提示 + 重发选项，保持待决可再答
 //  - P5 裁决后终态化：作答/超时后卡片 patch 终态（去按钮、显结果）
 //  - P7 回调载荷永不携带选项文本：aq:<qKey>:<optIdx>:<token>（下标引用）
-//  - 可达性（v0.15.2）：能否截流宿主原生提问以**真实投递证据**为准——canReachAnyTarget()
+//  - 可达性（v0.16.0）：能否截流宿主原生提问以**真实投递证据**为准——canReachAnyTarget()
 //    供拦截前预检（闸 A），askQuestions 的 onDelivery 回告供推送后回退（闸 B）。详见
 //    两个实现点的注释与 host/native-questions.mjs 的 waterfallHandler。
 //
@@ -294,7 +294,7 @@ export function createQuestionBridge(deps, strings) {
     }
   }
 
-  // ---- v0.15.2 投递可达性证据（原生提问桥「不可达也截流」修复）----
+  // ---- v0.16.0 投递可达性证据（原生提问桥「不可达也截流」修复）----
   // 缺陷：宿主原生提问桥原先只按「存在交互实例」判断能否截流。实例存在 ≠ 目标可达——
   // 配对已撤销、目标 chat 该 bot 根本看不见（Telegram `chat not found`）时，桥仍接管，
   // 推送全部失败后提问被本侧消费，桌面 survey 卡片随宿主超时一起消失。

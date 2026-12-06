@@ -24,7 +24,7 @@
 
 </div>
 
-`@leonhardthust/dsh-notifier@0.15.1` · test/ 2231 个测试 · 2231 个自动化契约测试
+`@leonhardthust/dsh-notifier@0.16.0` · test/ 2274 个测试 · 2274 个自动化契约测试
 
 ## 它解决什么
 

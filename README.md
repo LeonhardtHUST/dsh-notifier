@@ -25,7 +25,7 @@ Bring DeepSeek Harness to your phone: notifications, approvals, questions, remot
 
 </div>
 
-`@leonhardthust/dsh-notifier@0.15.1` · test/ 2231 tests · 2231 automated contract tests
+`@leonhardthust/dsh-notifier@0.16.0` · test/ 2274 tests · 2274 automated contract tests
 
 ## What it does
 

@@ -1,4 +1,4 @@
-// v0.15.2 原生提问桥「目标不可达也截流」回归测试（真实 router + 真实桥，不用 fake 桥）。
+// v0.16.0 原生提问桥「目标不可达也截流」回归测试（真实 router + 真实桥，不用 fake 桥）。
 //
 // 缺陷（现场证据：state.json 连续出现 aq: 行 status=resolved/resolvedBy=null，而 Telegram
 // getChat(chat_id) = 400 chat not found、getUpdates 0 条）：旧判定 canDeliver 只看
