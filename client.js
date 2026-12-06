@@ -381,6 +381,9 @@ window.__ModuleLoader__.load({
       const hide = () => { reset(); update({ phase: 'absent' }) }
       const inaccessible = status => status === 401 || status === 403
 
+      // 读取单飞：轮询、Home 刷新、epoch 重载与手动按钮都走这一个入口。一个在途
+      // GET 只发一次，后到的触发**共享同一个 promise 与同一个已解析 payload**（而不是
+      // 各自再发一次请求自己解析），因此并发读取不会互相覆盖 drafts / lastSuccessAt。
       function load(manual = false) {
         if (typeof fetch !== 'function' || (!manual && state.phase === 'session-only')) return Promise.resolve()
         if (read !== null) {
@@ -427,6 +430,8 @@ window.__ModuleLoader__.load({
             const drafts = actions.includes('return') ? Object.fromEntries(Object.entries(state.drafts).filter(([id]) => ids.has(id))) : {}
             update({ phase: 'ready', pending: payload.pending, actions, drafts, lastSuccessAt: Date.now(), refreshing: false,
               uncertain: state.uncertain.filter(id => ids.has(id)), refreshResult: request.manual ? 'success' : null })
+            // 共享给所有等待者的是同一个 payload 对象；失败/隐藏路径解析 undefined。
+            return payload
           } catch {
             if (read === request) {
               // A temporary failure cannot prove that a known legacy source was upgraded.

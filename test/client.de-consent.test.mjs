@@ -260,6 +260,65 @@ test('Native DE refresh single-flights, retains failed reads, and hides a missin
   assert.ok(owner.calls.every(call => call.method === 'GET'))
 })
 
+test('Native DE read is single-flight for concurrent poll and refresh triggers', async t => {
+  const gate = deferred()
+  const owner = fixture([ticket('id-a', 'session-a')])
+  owner.read = async response => { await gate.promise; return response }
+  const { controller, consent, timers } = setup(t, owner)
+  controller.mountDeConsent()
+  const first = controller.refreshDeConsent()
+  const second = controller.refreshDeConsent()
+  const poll = [...timers.values()].find(timer => timer.delay === 5000)
+  assert.ok(poll, 'mounting Home starts the automatic poll')
+  poll.callback()
+  await tick()
+  assert.equal(owner.calls.length, 1, 'poll, automatic mount read and both refreshes share one GET')
+  assert.equal(second, first, 'a later trigger reuses the in-flight read promise')
+  assert.equal(consent().refreshing, true)
+  gate.resolve()
+  const [one, two] = await Promise.all([first, second])
+  assert.equal(one, two, 'every waiter receives the same resolved payload object')
+  assert.deepEqual(one.pending.map(item => item.id), ['id-a'])
+  assert.equal(owner.calls.length, 1, 'resolving the shared read never starts a second GET')
+  assert.equal(consent().phase, 'ready')
+  assert.equal(consent().refreshing, false)
+  assert.equal(consent().refreshResult, 'success')
+  assert.ok(Number.isFinite(consent().lastSuccessAt))
+})
+
+test('Native DE joined refresh reuses the read and never resets drafts or last success', async t => {
+  const owner = fixture([ticket('id-a', 'session-a')])
+  owner.actions = ['approve', 'reject', 'always', 'return']
+  const { controller, consent } = setup(t, owner)
+  await controller.refreshDeConsent()
+  controller.writeDeDraft('id-a', 'keep me')
+  const successAt = consent().lastSuccessAt
+  assert.ok(Number.isFinite(successAt))
+
+  const gate = deferred()
+  owner.read = async response => { await gate.promise; return response }
+  const first = controller.refreshDeConsent()
+  await tick()
+  assert.equal(owner.calls.length, 2, 'the first refresh issues exactly one new GET')
+  controller.writeDeDraft('id-a', 'edited while the read is in flight')
+  const second = controller.refreshDeConsent()
+  assert.equal(second, first, 'the later trigger shares the in-flight read')
+  assert.equal(owner.calls.length, 2, 'the later trigger does not issue its own GET')
+  assert.equal(consent().refreshing, true)
+  assert.equal(consent().drafts['id-a'], 'edited while the read is in flight', 'joining does not reset draft state')
+
+  gate.resolve()
+  const [one, two] = await Promise.all([first, second])
+  assert.equal(one, two, 'both triggers resolve with the same read result')
+  assert.equal(one.enabled, true, 'the shared result is the parsed payload, not a second read')
+  assert.deepEqual(one.pending.map(item => item.id), ['id-a'])
+  assert.equal(consent().drafts['id-a'], 'edited while the read is in flight', 'the completed read keeps the draft')
+  assert.ok(Number.isFinite(consent().lastSuccessAt))
+  assert.ok(consent().lastSuccessAt >= successAt, 'success time advances instead of being reset')
+  assert.equal(consent().phase, 'ready')
+  assert.equal(consent().refreshing, false)
+})
+
 test('Native DE owner receipts prevent old reads from restoring a decided row', async t => {
   const old = deferred()
   const owner = fixture([ticket('id-a', 'session-a'), ticket('id-b', 'session-b')])
